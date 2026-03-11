@@ -74,11 +74,16 @@ app = App(token=SLACK_BOT_TOKEN)
 # ── Logging middleware — prints every incoming Slack event ─────────────
 @app.middleware
 def log_event(payload, next):
-    etype = payload.get("type", "unknown")
-    sub   = payload.get("subtype", "")
-    user  = payload.get("user") or payload.get("event", {}).get("user", "?")
-    text  = (payload.get("text") or payload.get("event", {}).get("text", ""))[:60]
-    log.info(f"EVENT  type={etype}{'/' + sub if sub else ''}  user={user}  text={text!r}")
+    try:
+        etype = payload.get("type", "unknown")
+        sub   = payload.get("subtype", "")
+        user  = payload.get("user") or payload.get("event", {}).get("user", "?")
+        # payload.get("text") can be a dict for button actions — convert to str safely
+        raw   = payload.get("text") or payload.get("event", {}).get("text", "") or ""
+        text  = str(raw)[:60]
+        log.info(f"EVENT  type={etype}{'/' + sub if sub else ''}  user={user}  text={text!r}")
+    except Exception:
+        pass  # never let logging crash the bot
     next()
 
 # ── States ────────────────────────────────────────────────────────────
@@ -88,6 +93,7 @@ WAITING_RELEASE_NAME  = "WAITING_RELEASE_NAME"
 WAITING_TEAM_ID       = "WAITING_TEAM_ID"
 WAITING_PROJECT       = "WAITING_PROJECT"
 WAITING_FILE          = "WAITING_FILE"
+WAITING_PAGE          = "WAITING_PAGE"
 GENERATING            = "GENERATING"
 
 # ── Session store: key = "user_id:channel_id" ────────────────────────
@@ -333,11 +339,13 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
 
     if state == IDLE:
         if _is_generate_trigger(text):
-            _set_session(user, channel, {
+            # Use _update_session (not _set_session) so status_ts is preserved.
+            # This lets _status_reply update the existing message in-place
+            # instead of posting a new top-level message every step.
+            _update_session(user, channel, {
                 "state":     WAITING_FIGMA_SOURCE,
                 "channel":   channel,
-                "thread_ts": thread_ts,   # None for DMs, msg ts for channels
-                "status_ts": None,        # reset so new session gets a fresh message
+                "thread_ts": thread_ts,
             })
             say(ASK_SOURCE)
         else:
@@ -359,11 +367,77 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
     elif state == WAITING_FILE:
         _handle_file_selection(client, say, user, channel, text, thread_ts)
 
+    elif state == WAITING_PAGE:
+        _handle_page_selection(client, say, user, channel, text, thread_ts)
+
     elif state == GENERATING:
         say("⏳ Your test cases are still being generated. Please wait a moment...")
 
 
 # ── State handlers ────────────────────────────────────────────────────
+
+def _process_figma_pat(
+    client, say, user: str, channel: str, api_key: str,
+    thread_ts: Optional[str], session: dict
+) -> None:
+    """Validate a Figma PAT (from modal or typed in chat) and advance the flow."""
+    try:
+        figma = FigmaAPIClient(api_key)
+        me    = figma.verify()
+    except Exception as exc:
+        say(
+            f"❌ *Could not verify your Figma Personal Access Token.*\n\n"
+            f"Error: `{exc}`\n\n"
+            "Please check the token and try again.\n"
+            "_(Figma → Account Settings → Personal Access Tokens)_"
+        )
+        return
+
+    display_name = me.get("email") or me.get("handle") or ""
+    save_figma_key(user, api_key, display_name)
+    log.info(f"Saved Figma API key for user {user} ({display_name})")
+
+    pending_key = session.get("pending_file_key")
+    if pending_key:
+        node_id      = session.get("pending_node_id")
+        release_name = session.get("release_name")
+        suggested    = session.get("suggested_name") or FigmaAPIClient.extract_release_name(session.get("pending_url", ""))
+        node_hint    = f"\n• Frame node: `{node_id}`" if node_id else ""
+
+        if release_name:
+            # Release name already set — go straight to generation
+            _update_session(user, channel, {"state": GENERATING, "pending_api_key": api_key})
+            say(
+                f"✅ *Figma token verified!* Starting generation...\n\n"
+                f"• Release: `{release_name}`{node_hint}\n\n"
+                f"_This takes 1–3 minutes. I'll upload the Excel file when done._"
+            )
+            _launch_pipeline(client, channel, user, pending_key, release_name, api_key, thread_ts, node_id)
+        else:
+            # No release name yet — fetch pages so user can pick
+            _update_session(user, channel, {"pending_api_key": api_key, "suggested_name": suggested})
+            say(f"✅ *Figma token verified!*\n• File key: `{pending_key}`{node_hint}\n\n_Fetching pages..._")
+            if not _ask_page_selection(say, user, channel, pending_key, api_key):
+                _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+                say(
+                    f"What would you like to call this release?\n"
+                    f"_(Reply with a name like `v2.1_login` or just `ok` to use `{suggested}`)_"
+                )
+    else:
+        name = me.get("name", "there")
+        _update_session(user, channel, {"state": WAITING_TEAM_ID, "api_key": api_key})
+        say(
+            f"✅ *Figma token verified!* Hello *{name}*. 👋\n\n"
+            f"How would you like to pick a design?\n\n"
+            f"*Option A — Direct file link* _(easiest)_\n"
+            f"Open the Figma file you want → copy the URL from your browser → paste it here.\n"
+            f"Works even if files are just shared with you, no team membership needed.\n\n"
+            f"*Option B — Browse your team projects*\n"
+            f"Open <https://www.figma.com|figma.com> → click your *team name* in the left sidebar → copy the URL → paste it here.\n"
+            f"URL looks like: `https://www.figma.com/files/team/987654321/My-Team`\n\n"
+            f"_Paste either a file URL or a team URL and I'll take it from there._"
+        )
+
 
 def _handle_figma_source(
     client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
@@ -400,19 +474,24 @@ def _handle_figma_source(
         })
 
         if api_key:
-            # API key available (org or saved) — go straight to release name
-            _update_session(user, channel, {
-                "state":           WAITING_RELEASE_NAME,
-                "pending_api_key": api_key,
-            })
             key_note = "_(using your saved Figma key)_" if not os.getenv("FIGMA_API_KEY") else ""
-            say(
-                f"✅ *Figma file detected!* {key_note}\n\n"
-                f"• File key: `{file_key}`{node_hint}\n"
-                f"• Suggested release name: `{release_name}`\n\n"
-                f"What would you like to call this release?\n"
-                f"_(Reply with a name like `v2.1_login` or just `ok` to use the suggested name)_"
-            )
+            _update_session(user, channel, {"pending_api_key": api_key})
+            say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`{node_hint}\n\n_Fetching pages..._")
+            # If user already specified a frame (node-id in URL), skip page selection
+            if node_id:
+                _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+                say(
+                    f"What would you like to call this release?\n"
+                    f"_(Reply with a name like `v2.1_login` or just `ok` to use `{release_name}`)_"
+                )
+            else:
+                if not _ask_page_selection(say, user, channel, file_key, api_key):
+                    # Fallback: single page or fetch error → ask for name
+                    _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+                    say(
+                        f"What would you like to call this release?\n"
+                        f"_(Reply with a name or just `ok` to use `{release_name}`)_"
+                    )
         else:
             # No API key — ask once, it'll be saved for future sessions
             _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE})
@@ -426,10 +505,17 @@ def _handle_figma_source(
             _send_api_key_button(client, channel, user, thread_ts)
         return
 
-    # ── Case 2: Figma API key via secure button (FIX #3) ──────────────
+    # ── Case 2: PAT typed directly in chat ────────────────────────────
+    # Detect figd_... or long alphanumeric token pasted in message text
+    session = _get_session(user, channel)
+    stripped = text.strip()
+    if API_KEY_RE.match(stripped) and session.get("pending_file_key"):
+        _process_figma_pat(client, say, user, channel, stripped, thread_ts, session)
+        return
+
+    # ── Case 3: Figma API key via secure button (FIX #3) ──────────────
     # Keys must no longer be sent as plain text in Slack messages.
     # If the user has a Figma URL already pending, show them the button.
-    session = _get_session(user, channel)
     if session.get("pending_file_key"):
         _send_api_key_button(client, channel, user, thread_ts)
         return
@@ -453,53 +539,78 @@ MODAL_ACTION_ID   = "api_key_input"
 def _send_api_key_button(
     client, channel: str, user: str, thread_ts: Optional[str]
 ) -> None:
-    """Post a message with a button that opens the secure modal."""
-    kwargs: Dict[str, Any] = {
-        "channel": channel,
-        "text": "🔑 I need your Figma API key to continue.",
-        "blocks": [
-            {
-                "type": "section",
-                "text": {
+    """
+    Show the Figma Personal Access Token button.
+    For DMs: update the existing status message in-place (no new history entry).
+    For channels: post new threaded message.
+    """
+    blocks = [
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    "🔑 *Figma Personal Access Token Required*\n\n"
+                    "To access your design I need your Figma Personal Access Token.\n"
+                    "Click the button below to enter it securely — "
+                    "it will *never appear in your Slack messages*.\n"
+                    "_I'll save it so you won't need to enter it again._"
+                ),
+            },
+        },
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "🔑 Enter Token Securely"},
+                    "style": "primary",
+                    "action_id": "open_figma_key_modal",
+                    "value": f"{user}|{channel}|{thread_ts or ''}",
+                }
+            ],
+        },
+        {
+            "type": "context",
+            "elements": [
+                {
                     "type": "mrkdwn",
                     "text": (
-                        "🔑 *Figma API Key Required*\n\n"
-                        "To access your design I need your Figma Personal Access Token.\n"
-                        "Click the button below to enter it securely — "
-                        "it will *never appear in your Slack messages*."
+                        "📌 *Figma → Account Settings → Personal Access Tokens*\n"
+                        "Your token is stored locally on the server and never logged."
                     ),
-                },
-            },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "🔑 Enter API Key Securely"},
-                        "style": "primary",
-                        "action_id": "open_figma_key_modal",
-                        "value": f"{user}|{channel}|{thread_ts or ''}",
-                    }
-                ],
-            },
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "mrkdwn",
-                        "text": (
-                            "📌 Get your token: "
-                            "*Figma → Account Settings → Personal Access Tokens*\n"
-                            "Your key is used only for this session and is never logged."
-                        ),
-                    }
-                ],
-            },
-        ],
-    }
+                }
+            ],
+        },
+    ]
+
+    fallback_text = "🔑 Figma Personal Access Token required — click to enter securely."
+    is_dm = channel.startswith("D")
+    session = _get_session(user, channel)
+    status_ts = session.get("status_ts") if is_dm else None
+
+    if status_ts:
+        # Update the existing message in-place — no new history entry
+        try:
+            client.chat_update(
+                channel=channel,
+                ts=status_ts,
+                text=fallback_text,
+                blocks=blocks,
+            )
+            log.info(f"UPDATE(button) channel={channel}  ts={status_ts}")
+            return
+        except Exception as exc:
+            log.warning(f"chat_update(button) failed ({exc}), posting new")
+
+    # Fallback: post new message
+    kwargs: Dict[str, Any] = {"channel": channel, "text": fallback_text, "blocks": blocks}
     if thread_ts:
         kwargs["thread_ts"] = thread_ts
-    client.chat_postMessage(**kwargs)
+    resp = client.chat_postMessage(**kwargs)
+    ts = resp.get("ts")
+    if is_dm and ts:
+        _update_session(user, channel, {"status_ts": ts})
 
 
 @app.action("open_figma_key_modal")
@@ -518,7 +629,7 @@ def handle_open_modal(ack, body, client) -> None:
             "type":             "modal",
             "callback_id":      MODAL_CALLBACK_ID,
             "private_metadata": value,
-            "title":            {"type": "plain_text", "text": "Figma API Key"},
+            "title":            {"type": "plain_text", "text": "Enter Figma Token"},
             "submit":           {"type": "plain_text", "text": "Submit"},
             "close":            {"type": "plain_text", "text": "Cancel"},
             "blocks": [
@@ -527,19 +638,19 @@ def handle_open_modal(ack, body, client) -> None:
                     "block_id": MODAL_BLOCK_ID,
                     "label":    {
                         "type": "plain_text",
-                        "text": "Figma Personal Access Token",
+                        "text": "Personal Access Token",
                     },
                     "element": {
                         "type":        "plain_text_input",
                         "action_id":   MODAL_ACTION_ID,
-                        "placeholder": {"type": "plain_text", "text": "figd_..."},
+                        "placeholder": {"type": "plain_text", "text": "figd_...  or  your token"},
                         "multiline":   False,
                     },
                     "hint": {
                         "type": "plain_text",
                         "text": (
                             "Figma → Account Settings → Personal Access Tokens. "
-                            "Your key is never stored and is only used for this session."
+                            "Saved securely on the server — you won't need to enter it again."
                         ),
                     },
                 }
@@ -575,76 +686,92 @@ def handle_modal_submission(ack, body, client) -> None:
         _status_reply(client, user, channel, text, thread_ts)
 
     if not api_key:
-        say("❌ No API key received. Please try the button again.")
+        say("❌ No token received. Please try the button again.")
         return
-
-    # Validate the key
-    try:
-        figma = FigmaAPIClient(api_key)
-        me    = figma.verify()
-    except Exception as exc:
-        say(
-            f"❌ *Could not verify your Figma API key.*\n\n"
-            f"Error: `{exc}`\n\n"
-            "Please check the token and click the button again.\n"
-            "_(Figma → Account Settings → Personal Access Tokens)_"
-        )
-        return
-
-    # Save verified key against Slack member ID so user never has to enter it again
-    display_name = me.get("email") or me.get("handle") or ""
-    save_figma_key(user, api_key, display_name)
-    log.info(f"Saved Figma API key for user {user} ({display_name})")
 
     session = _get_session(user, channel)
-    pending_key = session.get("pending_file_key")
+    _process_figma_pat(client, say, user, channel, api_key, thread_ts, session)
 
-    if pending_key:
-        # URL flow — file key already known
-        node_id      = session.get("pending_node_id")
-        release_name = session.get("release_name")
-        suggested    = session.get("suggested_name") or FigmaAPIClient.extract_release_name(session.get("pending_url", ""))
 
-        if not release_name:
-            # API key just verified — still need to ask for release name
-            _update_session(user, channel, {
-                "state":       WAITING_RELEASE_NAME,
-                "pending_api_key": api_key,
-                "suggested_name":  suggested,
-            })
-            node_hint = f"\n• Frame node: `{node_id}`" if node_id else ""
-            say(
-                f"✅ *API key verified!*\n\n"
-                f"• File key: `{pending_key}`{node_hint}\n"
-                f"• Suggested release name: `{suggested}`\n\n"
-                f"What would you like to call this release?\n"
-                f"_(Reply with a name like `v2.1_login` or just `ok` to use the suggested name)_"
-            )
-            return
+def _ask_page_selection(
+    say, user: str, channel: str, file_key: str, api_key: str
+) -> bool:
+    """
+    Fetch the file's pages and show a numbered list to the user.
+    Stores pages in session and sets state to WAITING_PAGE.
+    Returns True if pages were found, False if only one page (auto-select).
+    """
+    try:
+        figma = FigmaAPIClient(api_key)
+        pages = figma.get_file_pages(file_key)
+    except Exception as exc:
+        say(f"❌ Could not fetch file pages.\n\nError: `{exc}`")
+        return False
 
-        # Release name already set — proceed directly
-        node_hint = f"\n• Frame node: `{node_id}`" if node_id else ""
-        _update_session(user, channel, {"state": GENERATING})
-        say(
-            f"✅ *API key verified!* Starting generation...\n\n"
-            f"• Release: `{release_name}`{node_hint}\n\n"
-            f"_This takes 1–3 minutes. I'll upload the Excel file when done._"
-        )
-        _launch_pipeline(client, channel, user, pending_key, release_name, api_key, thread_ts, node_id)
+    if not pages:
+        return False
 
-    else:
-        # Browse mode — key given first, now ask for Team ID
-        name = me.get("name", "there")
-        _update_session(user, channel, {"state": WAITING_TEAM_ID, "api_key": api_key})
-        say(
-            f"✅ *API key verified!* Hello *{name}*. 👋\n\n"
-            f"Please provide your *Figma Team ID* so I can list your projects.\n\n"
-            f"📌 *How to find your Team ID:*\n"
-            f"1. Open Figma in your browser\n"
-            f"2. Click your team in the left sidebar\n"
-            f"3. The URL looks like: `figma.com/files/team/`*`YOUR_TEAM_ID`*`/...`\n"
-            f"4. Copy the numeric ID and reply here"
-        )
+    if len(pages) == 1:
+        # Only one page — auto-select, no need to ask
+        _update_session(user, channel, {
+            "state":          WAITING_RELEASE_NAME,
+            "selected_page":  pages[0],
+            "suggested_name": _sanitize_release_name(pages[0]["name"]),
+        })
+        return False
+
+    _update_session(user, channel, {"state": WAITING_PAGE, "pages": pages})
+
+    lines = [
+        "📄 *This file has multiple pages (releases):*\n\n"
+        "Which page do you want to generate test cases for?\n"
+        "Reply with the *number*:\n"
+    ]
+    for idx, page in enumerate(pages, 1):
+        lines.append(f"*{idx}.* {page['name']}")
+    say("\n".join(lines))
+    return True
+
+
+def _sanitize_release_name(name: str) -> str:
+    import re as _re
+    clean = _re.sub(r"[^\w\s\-]", "", name)
+    clean = _re.sub(r"\s+", "_", clean.strip())
+    return clean[:60] or "figma_release"
+
+
+def _handle_page_selection(
+    client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
+) -> None:
+    """User picked a page number from the list."""
+    session = _get_session(user, channel)
+    pages: List[Dict] = session.get("pages", [])
+    try:
+        idx = int(text.strip()) - 1
+        assert 0 <= idx < len(pages)
+    except (ValueError, AssertionError):
+        say(f"❓ Please reply with a number between *1* and *{len(pages)}*.")
+        return
+
+    page         = pages[idx]
+    release_name = _sanitize_release_name(page["name"])
+    file_key     = session.get("pending_file_key", "")
+    api_key      = session.get("pending_api_key", "")
+    node_id      = page["id"]   # page ID becomes the node_id for generation
+
+    if not file_key or not api_key:
+        say("❌ Session expired. Please share the Figma link again.")
+        _clear_session(user, channel)
+        return
+
+    _update_session(user, channel, {"state": GENERATING, "release_name": release_name})
+    say(
+        f"✅ *Page selected:* _{page['name']}_\n\n"
+        f"☕ *Grab a tea and chill!*\n"
+        f"_I'm generating your test cases for `{release_name}` — "
+        f"this takes 1–3 minutes. I'll upload the Excel when done._"
+    )
+    _launch_pipeline(client, channel, user, file_key, release_name, api_key, thread_ts, node_id)
 
 
 def _handle_release_name(
@@ -699,27 +826,92 @@ def _handle_release_name(
 def _handle_team_id(
     client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
 ) -> None:
-    team_id = text.strip()
-    if not re.match(r"^\d+$", team_id):
-        say("❓ The Team ID should be numeric (e.g. `987654321`). Please try again.")
-        return
-
     session = _get_session(user, channel)
     api_key = session.get("api_key", "")
+
+    # ── Path A: direct Figma file/design URL ──────────────────────────
+    file_key = FigmaAPIClient.extract_file_key(text)
+    if file_key:
+        figma_url    = _extract_full_url(text) or text.strip()
+        node_id      = FigmaAPIClient.extract_node_id(figma_url)
+        release_name = FigmaAPIClient.extract_release_name(figma_url)
+        node_hint    = f"\n• Frame node: `{node_id}`" if node_id else ""
+        _update_session(user, channel, {
+            "pending_file_key": file_key,
+            "pending_url":      figma_url,
+            "pending_node_id":  node_id,
+            "pending_api_key":  api_key,
+            "suggested_name":   release_name,
+        })
+        say(f"✅ *Figma file detected!*\n• File key: `{file_key}`{node_hint}\n\n_Fetching pages..._")
+        if node_id:
+            _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+            say(
+                f"What would you like to call this release?\n"
+                f"_(Reply with a name or just `ok` to use `{release_name}`)_"
+            )
+        elif not _ask_page_selection(say, user, channel, file_key, api_key):
+            _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+            say(
+                f"What would you like to call this release?\n"
+                f"_(Reply with a name or just `ok` to use `{release_name}`)_"
+            )
+        return
+
+    # ── Path B: "Recents / Shared with me" URL — not supported ────────
+    if "recents" in text or "fuid=" in text:
+        say(
+            "⚠️ *That's the Recents/Shared-with-me page* — Figma's API doesn't support listing files from there.\n\n"
+            "Instead, open the *specific Figma file* you want to test:\n"
+            "1. Click on the file to open it\n"
+            "2. Copy the URL from your browser (it will look like `figma.com/design/ABC123/...`)\n"
+            "3. Paste it here\n\n"
+            "_You don't need to be a team member — just having the file shared with you is enough._"
+        )
+        return
+
+    # ── Path C: team page URL or raw team ID ──────────────────────────
+    team_id = FigmaAPIClient.extract_team_id_from_url(text)
+    if not team_id:
+        say(
+            "❓ *I couldn't recognise that URL.*\n\n"
+            "Please paste one of these:\n\n"
+            "*Option A — Direct file link* _(works for shared files too)_\n"
+            "Open the Figma file → copy URL → paste here.\n"
+            "Looks like: `https://www.figma.com/design/ABC123/My-Design`\n\n"
+            "*Option B — Team page URL*\n"
+            "Open Figma → click your team in the sidebar → copy URL → paste here.\n"
+            "Looks like: `https://www.figma.com/files/team/987654321/My-Team`"
+        )
+        return
+
+    say(f"🔍 _Fetching projects for team `{team_id}`..._")
+
     try:
         figma    = FigmaAPIClient(api_key)
         projects = figma.get_team_projects(team_id)
     except Exception as exc:
-        say(f"❌ Failed to fetch projects.\n\nError: `{exc}`\n\nPlease verify your Team ID.")
+        say(
+            f"❌ *Could not fetch projects.*\n\nError: `{exc}`\n\n"
+            "This usually means you are *not a member* of that Figma team.\n\n"
+            "If files were just *shared with you* (not through a team), use a direct file link instead:\n"
+            "1. Open the specific Figma file\n"
+            "2. Copy the URL from your browser\n"
+            "3. Paste it here"
+        )
         return
 
     if not projects:
-        say("⚠️ No projects found in that team. Please verify your Team ID.")
+        say(
+            "⚠️ No projects found in that team.\n\n"
+            "If the files you want are *shared directly with you* (not in a team project), "
+            "open the file, copy the URL, and paste it here instead."
+        )
         return
 
-    _update_session(user, channel, {"state": WAITING_PROJECT, "projects": projects})
+    _update_session(user, channel, {"state": WAITING_PROJECT, "projects": projects, "team_id": team_id})
 
-    lines = ["📁 *Projects in your Figma account:*\n\nReply with the *project number*:\n"]
+    lines = ["📁 *Projects in your Figma team:*\n\nReply with the *number* to select a project:\n"]
     for idx, proj in enumerate(projects, 1):
         lines.append(f"*{idx}.* {proj['name']}")
     say("\n".join(lines))
@@ -857,7 +1049,8 @@ def _run_pipeline(
         f"• Screens: *{len(features)}*\n"
         f"• States detected: *{state_count}* (error, disabled, loading, …)\n"
         f"• Prototype interactions: *{iact_count}*\n\n"
-        f"_Generating test cases — this takes 1–3 minutes…_"
+        f"☕ *Grab a tea and chill!*\n"
+        f"_I'm generating your test cases — this takes 1–3 minutes. I'll drop the Excel file right here when done._"
     )
 
     # ── Step 3: Generate test cases ───────────────────────────────
@@ -962,7 +1155,8 @@ def _release_name_from_url(url: str) -> str:
 
 @app.error
 def handle_app_error(error, body, logger):
-    logger.error(f"App error: {error}")
+    import traceback
+    logger.error(f"App error: {error}\n{traceback.format_exc()}")
 
 
 # ── Entry point with auto-reconnect ───────────────────────────────────

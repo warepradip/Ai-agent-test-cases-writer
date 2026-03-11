@@ -43,6 +43,15 @@ class FigmaAPIClient:
         """Fetch full Figma file document."""
         return self._get(f"/files/{file_key}")
 
+    def get_file_pages(self, file_key: str) -> List[Dict[str, str]]:
+        """
+        Return a list of pages in the file as [{id, name}, ...].
+        Uses depth=1 to avoid downloading full node tree.
+        """
+        resp  = self._get(f"/files/{file_key}", params={"depth": 1})
+        pages = resp.get("document", {}).get("children", [])
+        return [{"id": p["id"], "name": p["name"]} for p in pages if p.get("type") == "CANVAS"]
+
     def extract_design_data(self, file_data: Dict, release_name: str) -> Dict:
         """Convert a Figma file document into the internal feature format."""
         document = file_data.get("document", {})
@@ -77,6 +86,26 @@ class FigmaAPIClient:
         """Extract file key from a Figma URL."""
         match = FILE_KEY_RE.search(url)
         return match.group(1) if match else None
+
+    @staticmethod
+    def extract_team_id_from_url(text: str) -> Optional[str]:
+        """
+        Extract team ID from a Figma team URL or a raw numeric ID.
+
+        Handles:
+          https://www.figma.com/files/team/987654321/My-Team
+          https://figma.com/files/987654321/...
+          987654321   (raw number)
+        """
+        # Try URL pattern first
+        match = re.search(r"figma\.com/files/(?:team/)?(\d{5,})", text)
+        if match:
+            return match.group(1)
+        # Fallback: plain numeric string
+        stripped = text.strip()
+        if re.match(r"^\d{5,}$", stripped):
+            return stripped
+        return None
 
     @staticmethod
     def extract_node_id(url: str) -> Optional[str]:
