@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qaagent.slackbot</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Developer/CommandLineTools/usr/bin/python3</string>
+        <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/slack_bot.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/output/bot.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/output/bot_error.log</string>
+</dict>
+</plist>

@@ -1,0 +1,34 @@
+{
+  "name": "Login Screen",
+  "type": "screen",
+  "description": "User authentication screen with email and password login, social login options, and forgot password flow.",
+  "components": [
+    { "type": "TEXT", "name": "App Logo", "characters": "MyApp" },
+    { "type": "TEXT", "name": "Screen Title", "characters": "Welcome Back" },
+    { "type": "INPUT", "name": "Email Field", "characters": "Enter your email address" },
+    { "type": "INPUT", "name": "Password Field", "characters": "Enter your password" },
+    { "type": "CHECKBOX", "name": "Remember Me Checkbox" },
+    { "type": "BUTTON", "name": "Login Button", "characters": "Log In" },
+    { "type": "LINK", "name": "Forgot Password Link", "characters": "Forgot Password?" },
+    { "type": "DIVIDER", "name": "OR Divider" },
+    { "type": "BUTTON", "name": "Google Login Button", "characters": "Continue with Google" },
+    { "type": "BUTTON", "name": "Apple Login Button", "characters": "Continue with Apple" },
+    { "type": "LINK", "name": "Sign Up Link", "characters": "Don't have an account? Sign Up" }
+  ],
+  "flows": [
+    "User enters email and password → taps Login → redirected to Home",
+    "User taps Forgot Password → enters email → receives reset email",
+    "User taps Google Login → OAuth flow → account linked → Home",
+    "Login fails → error toast shown → fields retain values"
+  ],
+  "validations": [
+    "Email must be valid format (x@x.x)",
+    "Password minimum 8 characters",
+    "Email field is required",
+    "Password field is required",
+    "Show/Hide password toggle",
+    "Login button disabled when fields are empty",
+    "Rate limiting after 5 failed attempts",
+    "Session token stored securely"
+  ]
+}
