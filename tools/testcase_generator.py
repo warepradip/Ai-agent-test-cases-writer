@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from rich.console import Console
@@ -19,8 +20,58 @@ from rich.console import Console
 console = Console()
 
 MODEL        = "claude-opus-4-6"
-VALID_TYPES  = {"Positive", "Negative", "Edge Case", "Validation", "UI", "Navigation", "Boundary"}
+VALID_TYPES  = {
+    "Positive", "Negative", "Edge Case", "Validation", "UI", "Navigation", "Boundary",
+    "Functional", "Regression", "Backend", "Security", "UX",
+    # compound types from real test cases (kept as-is)
+    "Functional / Regression", "Negative / Functional", "Edge / Regression",
+    "Edge / Security", "UI / Functional", "Functional / Backend",
+    "Backend / Functional", "UX / Negative",
+}
 VALID_PRIORITIES = {"High", "Medium", "Low"}
+
+# ── Load real-world training examples (few-shot) ───────────────────────
+def _load_training_examples() -> str:
+    """
+    Load curated real-world test cases from training_examples.json.
+    Returns a formatted string of 4 diverse examples to include in the prompt.
+    """
+    examples_path = Path(__file__).parent / "training_examples.json"
+    if not examples_path.exists():
+        return ""
+    try:
+        with open(examples_path, "r") as f:
+            examples = json.load(f)
+        # Pick a diverse set: Functional, Negative, Edge, Regression
+        picks = []
+        desired_types = ["Functional", "Negative", "Edge", "Regression", "Backend", "UI"]
+        for dtype in desired_types:
+            for ex in examples:
+                if dtype.lower() in ex.get("type", "").lower() and ex not in picks:
+                    picks.append(ex)
+                    break
+            if len(picks) >= 4:
+                break
+        if not picks:
+            picks = examples[:4]
+
+        lines = ["Here are examples of the exact quality and format expected:\n"]
+        for i, ex in enumerate(picks, 1):
+            lines.append(f"EXAMPLE {i}:")
+            lines.append(json.dumps({
+                "title":           ex["title"],
+                "precondition":    ex["precondition"],
+                "steps":           ex["steps"],
+                "expected_result": ex["expected_result"],
+                "type":            ex["type"],
+                "priority":        ex["priority"],
+            }, indent=2))
+            lines.append("")
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+_FEW_SHOT_EXAMPLES = _load_training_examples()
 
 SYSTEM_PROMPT = """You are a Senior QA Engineer with 10+ years of experience in:
 - Manual testing
@@ -217,10 +268,12 @@ class TestCaseGenerator:
             if interactions else ""
         )
 
+        few_shot = f"\n{_FEW_SHOT_EXAMPLES}\n" if _FEW_SHOT_EXAMPLES else ""
+
         return f"""Release: {release_name}
 Feature: {feature.get('name', 'Unknown')}
 Type: {feature.get('type', 'screen')}
-
+{few_shot}
 --- UI Description ---
 {raw_desc}
 
@@ -235,7 +288,8 @@ Type: {feature.get('type', 'screen')}
 {chr(10).join(f'  - {v}' for v in validations[:15]) or '(infer common validations)'}
 
 Generate 20-50 QA test cases as a JSON array only.
-Cover positive, negative, and edge case scenarios for every state and interaction listed above."""
+Match the quality, detail level, and writing style of the examples above.
+Cover positive, negative, edge case, regression, UI, and backend scenarios for every state and interaction listed."""
 
     # ──────────────────────────────────────────────────────────────────
     # Response parser
@@ -270,8 +324,9 @@ Cover positive, negative, and edge case scenarios for every state and interactio
                 "type":            item.get("type", "Positive"),
                 "priority":        item.get("priority", "Medium"),
             }
-            if tc["type"] not in VALID_TYPES:
-                tc["type"] = "Positive"
+            # Accept compound types like "Functional / Backend" — only reject truly unknown ones
+            if tc["type"] not in VALID_TYPES and "/" not in tc["type"]:
+                tc["type"] = "Functional"
             if tc["priority"] not in VALID_PRIORITIES:
                 tc["priority"] = "Medium"
             if len(tc["title"]) < 5 or len(tc["steps"]) < 10:

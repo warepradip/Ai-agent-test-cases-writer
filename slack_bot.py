@@ -21,6 +21,7 @@ Required Slack app scopes:
   Socket Mode      : enabled (needs App-Level Token with connections:write)
 """
 
+import difflib
 import json
 import os
 import re
@@ -47,6 +48,9 @@ if not SLACK_APP_TOKEN:
     print("   Get it: api.slack.com/apps → Socket Mode → App-Level Tokens")
     sys.exit(1)
 
+# Bot user ID — fetched once at startup for @mention detection in channel messages
+BOT_USER_ID: Optional[str] = None
+
 PROJECT_DIR = str(Path(__file__).parent)
 sys.path.insert(0, PROJECT_DIR)
 
@@ -55,7 +59,26 @@ from tools.figma_analyzer import FigmaAnalyzer
 from tools.testcase_generator import TestCaseGenerator
 from tools.excel_writer import ExcelWriter
 
+import logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-7s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("qa-agent")
+
 app = App(token=SLACK_BOT_TOKEN)
+
+
+# ── Logging middleware — prints every incoming Slack event ─────────────
+@app.middleware
+def log_event(payload, next):
+    etype = payload.get("type", "unknown")
+    sub   = payload.get("subtype", "")
+    user  = payload.get("user") or payload.get("event", {}).get("user", "?")
+    text  = (payload.get("text") or payload.get("event", {}).get("text", ""))[:60]
+    log.info(f"EVENT  type={etype}{'/' + sub if sub else ''}  user={user}  text={text!r}")
+    next()
 
 # ── States ────────────────────────────────────────────────────────────
 IDLE                  = "IDLE"
@@ -73,9 +96,46 @@ sessions: Dict[str, Dict[str, Any]] = {}
 _sessions_lock = threading.RLock()          # FIX #2: thread-safe sessions
 
 # ── Patterns ──────────────────────────────────────────────────────────
-TRIGGER_RE   = re.compile(r"(?:generate|create|make|build|run)\s+test\s+cases?", re.IGNORECASE)
 FIGMA_URL_RE = re.compile(r"https?://(?:www\.)?figma\.com/(?:file|design|proto)/[A-Za-z0-9_-]+")
 API_KEY_RE   = re.compile(r"^(?:figd_[A-Za-z0-9_-]{20,}|[A-Za-z0-9_\-]{40,})$")
+
+# ── Fuzzy trigger detection ────────────────────────────────────────────
+# Handles spelling mistakes: "genrate tset casses", "creat testcase", etc.
+_ACTION_VOCAB = {"generate", "create", "make", "build", "run", "write", "produce", "draft", "prepare"}
+_CASE_VOCAB   = {"cases", "case", "testcase", "testcases"}
+
+
+def _is_generate_trigger(text: str) -> bool:
+    """
+    Returns True if the message is asking to generate test cases,
+    even with spelling/grammar errors.
+
+    Requires all three: an action word + 'test' + 'case(s)'.
+    Uses fuzzy matching (difflib) so typos like 'genrate', 'casses',
+    'tset', 'creat' are all accepted.
+    """
+    t     = text.lower()
+    words = re.split(r"\W+", t)
+
+    # Fast path — exact phrase match
+    if re.search(r"(?:generate|create|make|build|run|write)\s+test\s+cases?", t):
+        return True
+
+    has_action = any(
+        difflib.get_close_matches(w, _ACTION_VOCAB, n=1, cutoff=0.72)
+        for w in words
+    )
+    # "test" check: also catches "tset", "testt", words containing "test"
+    has_test = "test" in t or any(
+        difflib.get_close_matches(w, {"test", "tests"}, n=1, cutoff=0.72)
+        for w in words
+    )
+    has_case = any(
+        difflib.get_close_matches(w, _CASE_VOCAB, n=1, cutoff=0.72)
+        for w in words
+    )
+
+    return has_action and has_test and has_case
 
 # ── Static messages ───────────────────────────────────────────────────
 ASK_SOURCE = """\
@@ -132,35 +192,49 @@ def _clear_session(user: str, channel: str) -> None:
         sessions.pop(_session_key(user, channel), None)
 
 
-def _is_dm(channel_type: Optional[str]) -> bool:
-    """True for direct messages and multi-party IMs."""
-    return channel_type in ("im", "mpim") if channel_type else False
+def _is_dm(channel_type: Optional[str], channel: Optional[str] = None) -> bool:
+    """True for direct messages and multi-party IMs.
+    Falls back to channel ID prefix check ('D' = DM, 'G' never, but check type first).
+    """
+    if channel_type in ("im", "mpim"):
+        return True
+    # Fallback: DM channel IDs always start with 'D'
+    if channel and channel.startswith("D"):
+        return True
+    return False
 
 
 # ── Slack reply helper ────────────────────────────────────────────────
 
-def _reply(client, channel: str, text: str, thread_ts: Optional[str] = None) -> None:
-    """Post a message, optionally inside a thread."""
+def _reply(client, channel: str, text: str, thread_ts: Optional[str] = None) -> Optional[str]:
+    """
+    Post a message, optionally threaded.
+    Returns the ts of the sent message (used to anchor follow-up replies).
+    """
     kwargs: Dict[str, Any] = {"channel": channel, "text": text}
     if thread_ts:
         kwargs["thread_ts"] = thread_ts
-    client.chat_postMessage(**kwargs)
+    try:
+        resp = client.chat_postMessage(**kwargs)
+        ts   = resp.get("ts")
+        log.info(f"SENT   channel={channel}  thread={thread_ts or 'top-level'}  ts={ts}")
+        return ts
+    except Exception as exc:
+        log.error(f"chat_postMessage failed: {exc}")
+        return None
 
 
 # ── Event handlers ────────────────────────────────────────────────────
 
 @app.event("app_mention")
 def handle_mention(event, client, say):
-    """
-    @mention in any channel.
-    Strips the mention tag, then routes normally.
-    All bot replies go into a thread so the channel stays clean.
-    """
-    user       = event.get("user")
-    channel    = event.get("channel")
-    text       = re.sub(r"<@[A-Z0-9]+>", "", event.get("text", "")).strip()
-    thread_ts  = event.get("thread_ts") or event.get("ts")  # reply in thread
+    """@mention in any channel — reply in thread to keep channel clean."""
+    user      = event.get("user")
+    channel   = event.get("channel")
+    text      = re.sub(r"<@[A-Z0-9]+>", "", event.get("text", "")).strip()
+    thread_ts = event.get("thread_ts") or event.get("ts")
 
+    log.info(f"MENTION  user={user}  channel={channel}  text={text[:50]!r}")
     _update_session(user, channel, {"thread_ts": thread_ts})
     _route(client, user, channel, text, thread_ts)
 
@@ -169,11 +243,9 @@ def handle_mention(event, client, say):
 def handle_message(event, client, say):
     """
     Handles messages in:
-      - DMs            : always processed
-      - Channels       : only processed when the user has an active session
-                         (prevents the bot from reacting to every channel message)
+      - DMs (im/mpim) : always processed
+      - Channels      : only when user has an active session OR message is an @mention
     """
-    # Ignore bot messages, edits, deletes, etc.
     if event.get("bot_id") or event.get("subtype"):
         return
 
@@ -181,18 +253,42 @@ def handle_message(event, client, say):
     channel      = event.get("channel")
     channel_type = event.get("channel_type")
     text         = event.get("text", "").strip()
+    msg_ts       = event.get("ts")
 
     if not user or not channel or not text:
         return
 
     session = _get_session(user, channel)
-    is_dm   = _is_dm(channel_type)
+    is_dm   = _is_dm(channel_type, channel)
 
-    # In channels: only respond if there's an active session for this user+channel
+    log.info(f"MSG  is_dm={is_dm}  user={user}  channel={channel}  text={text[:60]!r}")
+
+    # Detect @mention of the bot in a channel message
+    # This is a fallback for when app_mention event is not firing
+    bot_mentioned = BOT_USER_ID and f"<@{BOT_USER_ID}>" in text
+
+    if bot_mentioned and not is_dm:
+        # Strip the @mention from text and route as a mention
+        clean_text = re.sub(r"<@[A-Z0-9]+>", "", text).strip()
+        thread_ts  = event.get("thread_ts") or msg_ts
+        log.info(f"MENTION_FALLBACK  user={user}  channel={channel}  text={clean_text[:50]!r}")
+        _update_session(user, channel, {"thread_ts": thread_ts})
+        _route(client, user, channel, clean_text, thread_ts)
+        return
+
+    # In channels: only respond if there's an active session (non-mention messages)
     if not is_dm and not session:
         return
 
-    thread_ts = session.get("thread_ts") if session else None
+    # ── Thread logic ───────────────────────────────────────────────
+    # DMs  : never thread — reply directly in the main chat so the
+    #        user sees the response immediately without clicking anything.
+    # Channels : use thread_ts from session (set by handle_mention).
+    if is_dm:
+        thread_ts = None
+    else:
+        thread_ts = session.get("thread_ts") if session else None
+
     _route(client, user, channel, text, thread_ts)
 
 
@@ -205,12 +301,14 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
     session = _get_session(user, channel)
     state   = session.get("state", IDLE)
 
+    log.info(f"ROUTE  user={user}  state={state}  thread={thread_ts}")
+
     if state == IDLE:
-        if TRIGGER_RE.search(text):
+        if _is_generate_trigger(text):
             _set_session(user, channel, {
                 "state":     WAITING_FIGMA_SOURCE,
                 "channel":   channel,
-                "thread_ts": thread_ts,
+                "thread_ts": thread_ts,   # None for DMs, msg ts for channels
             })
             say(ASK_SOURCE)
         else:
@@ -666,6 +764,7 @@ def _run_pipeline(
     node_id: Optional[str] = None,
 ) -> None:
     start = datetime.now()
+    log.info(f"PIPELINE START  user={user}  release={release_name}  file={file_key}  node={node_id}")
 
     def post(text: str) -> None:
         _reply(client, channel, text, thread_ts)
@@ -803,10 +902,17 @@ def _release_name_from_url(url: str) -> str:
     return FigmaAPIClient.extract_release_name(url)
 
 
-# ── Entry point ───────────────────────────────────────────────────────
+# ── Global error handler — logs errors, keeps bot alive ───────────────
 
-if __name__ == "__main__":
-    import shutil
+@app.error
+def handle_app_error(error, body, logger):
+    logger.error(f"App error: {error}")
+
+
+# ── Entry point with auto-reconnect ───────────────────────────────────
+
+def _start_bot() -> None:
+    import shutil, time
 
     figma_key_status = "shared org key set ✓" if os.getenv("FIGMA_API_KEY") else "not set — users will enter their own"
     claude_cli       = shutil.which("claude")
@@ -816,22 +922,49 @@ if __name__ == "__main__":
     print("  QA Agent Slack Bot — Starting")
     print("=" * 60)
     print(f"  Generator  : {gen_mode}")
-    print(f"  Claude CLI : {claude_cli or '✗ NOT FOUND — run: npm i -g @anthropic-ai/claude-code'}")
+    print(f"  Claude CLI : {claude_cli or '✗ NOT FOUND'}")
     print(f"  Figma key  : {figma_key_status}")
     print()
-    print("  Your teammates can now use the bot:")
-    print("  • DM the bot         → just type 'generate test cases'")
-    print("  • In any channel     → @mention the bot to start")
-    print("                         then reply in the thread")
+    print("  Teammates can use the bot by:")
+    print("  • DM @QA-Agent directly → type 'generate test cases'")
+    print("  • In any channel        → @QA-Agent generate test cases")
     print()
-    print("  The bot runs on YOUR machine using YOUR Claude Pro plan.")
+    print("  Running on YOUR machine, YOUR Claude Pro plan.")
     print("  No API charges. No setup needed for your team.")
     print("=" * 60)
     print()
 
     if not claude_cli and not os.getenv("ANTHROPIC_API_KEY"):
-        print("  WARNING: claude CLI not found and no ANTHROPIC_API_KEY set.")
-        print("  Test case generation will fail. Install Claude Code CLI first.")
+        print("  WARNING: claude CLI not found. Generation will fail.")
         print()
 
-    SocketModeHandler(app, SLACK_APP_TOKEN).start()
+    # Fetch bot user ID once at startup (used for @mention fallback detection)
+    global BOT_USER_ID
+    try:
+        auth = app.client.auth_test()
+        BOT_USER_ID = auth.get("user_id")
+        log.info(f"Bot user ID: {BOT_USER_ID}  ({auth.get('user')})")
+    except Exception as exc:
+        log.warning(f"Could not fetch bot user ID: {exc}")
+
+    # Auto-reconnect loop — handles ConnectionResetError and other drops
+    attempt = 0
+    while True:
+        try:
+            attempt += 1
+            if attempt > 1:
+                print(f"  Reconnecting... (attempt {attempt})")
+            handler = SocketModeHandler(app, SLACK_APP_TOKEN)
+            handler.start()
+        except KeyboardInterrupt:
+            print("\n  Bot stopped by user.")
+            break
+        except Exception as exc:
+            wait = min(30, 5 * attempt)   # back-off: 5s, 10s, 15s ... max 30s
+            print(f"  Connection error: {exc}")
+            print(f"  Reconnecting in {wait}s...")
+            time.sleep(wait)
+
+
+if __name__ == "__main__":
+    _start_bot()

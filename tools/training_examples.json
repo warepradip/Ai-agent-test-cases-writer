@@ -1,0 +1,227 @@
+[
+  {
+    "title": "Verify fresh user logs in to MyMotor and searches a vehicle number from the home screen",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Sign up using Google.\n2. Enter any vehicle number in the search input box (e.g., MH14LW8176).\n3. Tap on the Search button.",
+    "expected_result": "1. Verify the OTP bottom sheet is triggered successfully.\n2. Verify \"Verify your account\" title is visible on the bottom sheet.\n3. Verify the mobile number input box is visible with numeric-only input validation enabled.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP", "Parivahan", "Motor"]
+  },
+  {
+    "title": "Verify tapping on Proceed button on OTP bottom sheet for a new user",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Enter a valid mobile number in the input box.\n2. Tap on the Proceed button.",
+    "expected_result": "1. Verify the OTP input box is displayed immediately after tapping Proceed.\n2. Verify the Edit button is visible next to the mobile number input box.\nNOTE: Resend OTP is disabled",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP", "Parivahan"]
+  },
+  {
+    "title": "Verify OTP verification with a valid OTP",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Enter the valid OTP received after tapping Proceed.",
+    "expected_result": "Verify the user is successfully verified and redirected to the RC search details screen.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP"]
+  },
+  {
+    "title": "Verify OTP verification with valid OTP after timeout",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Enter a valid OTP after the OTP validity time has expired.",
+    "expected_result": "1. Verify micro-feedback message is displayed: \"OTP has expired, please try again.\"\n2. Verify the user is able to resend the OTP from the same screen.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP", "timeout"]
+  },
+  {
+    "title": "Verify OTP verification with invalid OTP",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Enter an invalid OTP.",
+    "expected_result": "Verify micro-feedback message is displayed: \"The OTP you have entered is incorrect, please try again.\"",
+    "type": "Negative",
+    "priority": "Medium",
+    "tags": ["OTP", "negative"]
+  },
+  {
+    "title": "Verify user's mobile number is registered in database after successful OTP verification",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Enter a valid mobile number.\n2. Tap on Proceed.\n3. Enter a valid OTP.\n4. Tap on Proceed.",
+    "expected_result": "Verify the user's mobile number is successfully registered in the database against the user account.",
+    "type": "Backend / Functional",
+    "priority": "High",
+    "tags": ["OTP", "backend", "database"]
+  },
+  {
+    "title": "Verify Verified tag is visible next to mobile number on Profile screen",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Complete the OTP verification process.\n2. Navigate to the Profile screen.",
+    "expected_result": "Verify the \"Verified\" badge is visible next to the registered mobile number.",
+    "type": "UI / Functional",
+    "priority": "High",
+    "tags": ["OTP", "UI", "profile"]
+  },
+  {
+    "title": "Verify searching any vehicle number from a verified user account",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Search for any vehicle number.\n2. Tap on the Search button.",
+    "expected_result": "Verify the RC details screen is displayed and the OTP flow is not triggered for a verified user.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["verified user", "RC search"]
+  },
+  {
+    "title": "Verify adding a vehicle to Garage from a verified user account",
+    "precondition": "Set OTP remote config value to parivahan",
+    "steps": "1. Tap on My Garage.\n2. Enter a vehicle number.\n3. Add the vehicle to the garage.",
+    "expected_result": "Verify OTP verification is not triggered for an already registered user.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["garage", "verified user"]
+  },
+  {
+    "title": "Verify updating mobile number from Profile section triggers OTP flow and updates mobile number in database for a verified user",
+    "precondition": "1. User is logged in.\n2. User account is already verified with an existing mobile number.\n3. OTP remote config value is set to parivahan or mymotor.",
+    "steps": "1. Navigate to the Profile section.\n2. Tap on Edit / Update Mobile Number option.\n3. Enter a new valid mobile number.\n4. Tap on Proceed / Update button.\n5. Verify OTP flow is triggered.\n6. Enter valid OTP received on the new mobile number.\n7. Tap on Proceed / Verify button.",
+    "expected_result": "1. Verify OTP bottom sheet is triggered successfully for mobile number update.\n2. Verify OTP verification is completed successfully.\n3. Verify the mobile number is updated successfully in the Profile screen.\n4. Verify the updated mobile number is saved in the database against the user account.\n5. Verify \"Verified\" badge is displayed next to the updated mobile number.",
+    "type": "Functional / Backend",
+    "priority": "High",
+    "tags": ["OTP", "profile", "mobile update"]
+  },
+  {
+    "title": "Verify MH challan search triggers OTP flow for a verified user",
+    "precondition": "1. Set OTP remote config value to parivahan\n2. User is already verified via OTP during RC search",
+    "steps": "1. Login with a verified user account.\n2. Navigate to the home screen.\n3. Enter an MH vehicle number in challan search (e.g., MH14LW8176).\n4. Tap on the Search button.",
+    "expected_result": "1. Verify OTP bottom sheet is triggered despite the user being verified.\n2. Verify \"Verify your account\" title is visible on the bottom sheet.\n3. Verify mobile number input box is visible with numeric-only validation.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["challan", "OTP", "Maharashtra"]
+  },
+  {
+    "title": "Verify OTP is triggered only once for MH challan search against vehicle number and not RC search for verified user",
+    "precondition": "1. Set OTP remote config value to parivahan.\n2. User is already verified via OTP.\n3. User has not previously completed OTP verification for MH challan search for the same vehicle number.",
+    "steps": "1. Login with a verified user account.\n2. Search for an MH vehicle number using RC search.\n3. Verify navigation to RC details screen.\n4. Navigate back to the home screen.\n5. Search for the same MH vehicle number using Challan search.\n6. Complete OTP verification when prompted.\n7. Navigate back to the home screen.\n8. Search for the same MH vehicle number again using Challan search.",
+    "expected_result": "1. Verify RC search does not trigger OTP flow for the verified user.\n2. Verify OTP flow is triggered only once during the first MH challan search for the vehicle number.\n3. Verify challan details screen is displayed successfully after OTP verification.\n4. Verify subsequent MH challan searches for the same vehicle number do not trigger OTP again.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["challan", "OTP", "one-time"]
+  },
+  {
+    "title": "Verify OTP flow is restricted for 24 hours when Parivahan returns 503 during OTP verification",
+    "precondition": "1. Set OTP remote config value to parivahan.\n2. User is logged in and verified user state exists.\n3. Parivahan OTP API is mocked/configured to return 503",
+    "steps": "1. Search for any vehicle number that triggers OTP flow.\n2. Enter mobile number and tap Proceed.\n3. Wait for OTP verification API response.",
+    "expected_result": "1. Verify OTP verification fails due to 503 service unavailable.\n2. Verify user is shown appropriate micro-feedback message (e.g., \"Service temporarily unavailable, please try later\").\n3. Verify OTP flow is blocked for 24 hours for the user",
+    "type": "Negative / Functional",
+    "priority": "High",
+    "tags": ["OTP", "503", "24h restriction"]
+  },
+  {
+    "title": "Verify OTP cannot be triggered again within 24 hours after Parivahan failure",
+    "precondition": "1. OTP restriction is already applied due to Parivahan 500/503.\n2. 24-hour window has not elapsed.",
+    "steps": "1. Attempt RC or challan search again within 24 hours.\n2. Try to trigger OTP flow.",
+    "expected_result": "1. Verify OTP bottom sheet is not displayed.\n2. Verify user is shown a restriction message (e.g., \"OTP verification is temporarily disabled. Please try again later\").",
+    "type": "Negative",
+    "priority": "High",
+    "tags": ["OTP", "restriction", "24h"]
+  },
+  {
+    "title": "Verify OTP remains blocked even if remote config changes from parivahan to mymotor within 24 hours",
+    "precondition": "1. OTP restriction is active due to Parivahan failure.\n2. Remote config is changed to mymotor.\n3. 24-hour restriction window is still active.",
+    "steps": "1. Attempt RC or challan search again.\n2. Observe OTP behavior.",
+    "expected_result": "Verify OTP flow is still not triggered despite remote config change to mymotor during the restriction period.",
+    "type": "Edge / Regression",
+    "priority": "High",
+    "tags": ["OTP", "remote config", "edge case"]
+  },
+  {
+    "title": "Verify OTP flow is allowed again after 24 hours restriction period expires",
+    "precondition": "1. OTP restriction was applied earlier.\n2. 24 hours have fully elapsed since restriction timestamp.\n3. Remote config remains parivahan or mymotor.",
+    "steps": "1. Trigger RC or challan search after 24 hours.\n2. Enter mobile number and tap Proceed.",
+    "expected_result": "Verify OTP flow is triggered successfully and user can complete OTP verification.",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP", "restriction expiry"]
+  },
+  {
+    "title": "Verify restriction timer is calculated from first failure and not extended on repeated attempts",
+    "precondition": "1. Parivahan returns 503.\n2. OTP restriction is applied.",
+    "steps": "1. Attempt to trigger OTP multiple times within the 24-hour window.",
+    "expected_result": "1. Verify restriction timer does not reset or extend on repeated attempts.\n2. Restriction expiry remains based on first failure timestamp.",
+    "type": "Edge / Regression",
+    "priority": "High",
+    "tags": ["OTP", "restriction", "edge case"]
+  },
+  {
+    "title": "Verify OTP restriction is user-specific and does not affect other users",
+    "precondition": "1. User A encounters Parivahan 500/503 and OTP restriction is applied.\n2. User B is a different verified user.",
+    "steps": "1. Login as User B.\n2. Trigger RC or challan search.",
+    "expected_result": "Verify OTP flow works normally for User B and restriction applies only to User A.",
+    "type": "Edge / Security",
+    "priority": "High",
+    "tags": ["OTP", "restriction", "multi-user"]
+  },
+  {
+    "title": "Verify OTP restriction is vehicle-agnostic for the same user",
+    "precondition": "1. OTP restriction is active for the user.\n2. Restriction window not expired.",
+    "steps": "1. Search a different vehicle number.\n2. Attempt to trigger OTP flow.",
+    "expected_result": "Verify OTP flow is blocked for all vehicle numbers for the restricted user during the 24-hour window.",
+    "type": "Edge",
+    "priority": "High",
+    "tags": ["OTP", "restriction", "vehicle agnostic"]
+  },
+  {
+    "title": "Verify app relaunch does not reset OTP restriction",
+    "precondition": "1. OTP restriction is active.\n2. 24-hour window not expired.",
+    "steps": "1. Kill and relaunch the app.\n2. Login again.\n3. Attempt any RC or challan search.",
+    "expected_result": "Verify OTP flow remains blocked after app relaunch.",
+    "type": "Regression",
+    "priority": "Medium",
+    "tags": ["OTP", "restriction", "app relaunch"]
+  },
+  {
+    "title": "Verify clear error messaging is shown when OTP is restricted",
+    "precondition": "1. OTP restriction is active.",
+    "steps": "1. Attempt to trigger OTP within restriction window.",
+    "expected_result": "Verify a clear, user-friendly message is shown indicating OTP is temporarily disabled and retry time window.",
+    "type": "UX / Negative",
+    "priority": "Low",
+    "tags": ["OTP", "UX", "error message"]
+  },
+  {
+    "title": "Verify registered mobile number persists after app uninstall and reinstall and OTP is not triggered unless user updates the mobile number",
+    "precondition": "1. User is logged in and has successfully completed mobile number OTP verification.\n2. Mobile number is registered and verified against the user in the database.\n3. User is logged out of the app.",
+    "steps": "1. Uninstall the application from the device.\n2. Reinstall the application.\n3. Launch the app and log in with the same user account.\n4. Navigate to the Profile section.\n5. Perform RC search and MH challan search.",
+    "expected_result": "1. Verify the previously registered mobile number is displayed in the Profile section.\n2. Verify \"Verified\" badge is displayed next to the mobile number.\n3. Verify OTP flow is not triggered for RC search or MH challan search after reinstall.\n4. Verify OTP flow is triggered only when the user chooses to update the mobile number from the Profile section.",
+    "type": "Functional / Regression",
+    "priority": "High",
+    "tags": ["OTP", "uninstall", "reinstall", "regression"]
+  },
+  {
+    "title": "Verify no OTP flow should triggered if remote config value is set as N",
+    "precondition": "1. Set remote config to N",
+    "steps": "1. Try to do RC or challan search with any vehicle number.",
+    "expected_result": "Verify OTP flow will not triggered for any searches",
+    "type": "Functional",
+    "priority": "High",
+    "tags": ["OTP", "remote config", "disabled"]
+  },
+  {
+    "title": "Verify user is not redirected to Profile screen when mobile number is null",
+    "precondition": "1. User is logged in.\n2. Mobile number is null / not registered against the user account in the database.\n3. Set Remote config to N",
+    "steps": "1. Tap on the Menu button from the home screen.\n2. Observe the Profile card UI.",
+    "expected_result": "1. Verify mobile number is not displayed in the Profile card.\n2. Verify tapping on the Profile card does not redirect the user to the Profile screen.\n3. Verify no OTP flow is triggered.",
+    "type": "Negative / Functional",
+    "priority": "High",
+    "tags": ["profile", "null mobile", "UI"]
+  },
+  {
+    "title": "Verify user is redirected to Profile screen when mobile number exists and mobile number field is non-editable",
+    "precondition": "1. User is logged in.\n2. A valid mobile number exists and is registered against the user account.",
+    "steps": "1. Tap on the Menu button from the home screen.\n2. Navigate to the Profile screen.\n3. Observe the mobile number field.",
+    "expected_result": "1. Verify user is successfully redirected to the Profile screen.\n2. Verify the registered mobile number is displayed in the Profile screen.\n3. Verify the mobile number input field does not have an Edit option.\n4. Verify the mobile number field is read-only.",
+    "type": "Functional / UI",
+    "priority": "High",
+    "tags": ["profile", "read-only", "UI"]
+  }
+]
