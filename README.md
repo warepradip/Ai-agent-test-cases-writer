@@ -1,97 +1,310 @@
 # QA Automation AI Agent
 
-Automatically generates professional QA test cases from Figma design files using **Claude Opus 4.6**. Exports colour-coded Excel sheets and sends a Slack DM when done.
+Automatically generates professional QA test cases from Figma design files using **Claude Opus 4.6**. Exports colour-coded Excel sheets and sends Slack notifications when done.
+
+```
+Figma URL / Design Files  →  Claude Opus 4.6  →  Excel (.xlsx)  →  Slack Upload
+```
 
 ---
 
-## How It Works
+## Table of Contents
 
-```
-Figma_Designs/<release>/   →   Claude Opus 4.6   →   output/<release>_test_cases.xlsx   →   Slack DM
-```
-
-1. Reads design files (`.json`, `.md`, `.txt`) from `Figma_Designs/<release_name>/`
-2. Generates 20–50 test cases per feature (Positive, Negative, Edge Case, Validation, UI Behavior, Navigation, Boundary)
-3. Exports a colour-coded Excel file with a Summary sheet + one sheet per feature
-4. Sends a Slack DM with the results summary
+- [Prerequisites](#prerequisites)
+- [Setup](#setup)
+- [Slack Bot — Quick Reference](#slack-bot--quick-reference)
+- [Running the CLI Agent](#running-the-cli-agent)
+- [Slack Bot Commands](#slack-bot-commands)
+- [Live Logs](#live-logs)
+- [Project Structure](#project-structure)
+- [Design File Formats](#design-file-formats)
+- [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Prerequisites
 
-| Requirement | Version / Notes |
+| Requirement | Notes |
 |---|---|
-| Python | 3.9 or higher |
-| Claude Code CLI | `claude` must be in PATH |
-| Anthropic API Key | Claude Opus 4.6 access required |
-| Slack Bot Token | Optional — for DM notifications |
-
-### Install Claude Code CLI
-
-```bash
-npm install -g @anthropic-ai/claude-code
-```
+| Python 3.9+ | `python3 --version` |
+| Claude Code CLI | `npm install -g @anthropic-ai/claude-code` |
+| Slack Bot Token | `xoxb-...` from api.slack.com/apps |
+| Slack App Token | `xapp-...` — required for Socket Mode |
+| Figma API Key | Account Settings → Personal Access Tokens |
 
 ---
 
 ## Setup
 
-### 1. Clone / download the project
-
-```bash
-cd /Users/pradipware/Documents/Ai\ Agents/AI-agent-Testcases-creator
-```
-
-### 2. Install Python dependencies
+### 1. Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. Configure environment variables
+### 2. Configure environment
 
 ```bash
 cp .env.example .env
 ```
 
-Open `.env` and fill in your values:
+Edit `.env`:
 
 ```env
-# Required
-ANTHROPIC_API_KEY=sk-ant-...
-
-# Slack — Option A: Bot Token (sends a DM to you)
+# Slack (required for bot)
 SLACK_TOKEN=xoxb-your-bot-token
-SLACK_CHANNEL=U09XXXXXXX      # your Slack Member ID
+SLACK_APP_TOKEN=xapp-your-app-token
+SLACK_CHANNEL=U09XXXXXXX          # your Slack Member ID
 
-# Slack — Option B: Incoming Webhook (sends to a channel)
-# SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
+# Figma (optional — users can enter their own key via bot)
+FIGMA_API_KEY=
+
+# Anthropic (optional — only if you want paid SDK mode)
+# ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-**How to get your Slack Member ID:** In Slack, click your profile picture → View Profile → ⋮ (More) → Copy member ID
+### 3. Slack App configuration
 
-**How to create a Slack Bot Token:**
-1. Go to https://api.slack.com/apps → Create New App → From Scratch
-2. OAuth & Permissions → Bot Token Scopes → add `chat:write`
-3. Install App to Workspace → copy the **Bot User OAuth Token** (`xoxb-...`)
+Go to [api.slack.com/apps](https://api.slack.com/apps) → your app:
+
+**OAuth & Permissions → Bot Token Scopes:**
+```
+chat:write
+files:write
+im:history
+im:read
+channels:history
+groups:history
+app_mentions:read
+```
+
+**Event Subscriptions → Subscribe to bot events:**
+```
+app_mention
+message.im
+message.channels
+message.groups
+```
+
+**Settings → Socket Mode:** Enable, generate App-Level Token with `connections:write`
+
+After any scope/event change → **OAuth & Permissions → Reinstall to Workspace**
 
 ---
 
-## Add Your Design Files
+## Slack Bot — Quick Reference
 
-Create a folder inside `Figma_Designs/` named after your release:
+### Start the bot
 
-```
-Figma_Designs/
-  my_release_v1/
-    login_screen.json
-    dashboard.md
-    settings.txt
+```bash
+cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
+python3 slack_bot.py
 ```
 
-### Supported File Formats
+### Start in background (keeps running after terminal closes)
 
-**JSON** — Figma export or feature descriptor:
+```bash
+cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
+nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
+echo "Bot PID: $!"
+```
+
+### Stop the bot
+
+```bash
+pkill -f slack_bot.py
+```
+
+### Restart the bot
+
+```bash
+pkill -f slack_bot.py && sleep 1
+cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
+nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
+echo "Bot PID: $!"
+```
+
+### Check if bot is running
+
+```bash
+pgrep -f slack_bot.py && echo "Running" || echo "Not running"
+```
+
+### View live logs
+
+```bash
+tail -f /tmp/qaagent-bot.log
+```
+
+### View last 50 log lines
+
+```bash
+tail -50 /tmp/qaagent-bot.log
+```
+
+### Clear logs and restart fresh
+
+```bash
+pkill -f slack_bot.py
+> /tmp/qaagent-bot.log
+cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
+nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
+tail -f /tmp/qaagent-bot.log
+```
+
+---
+
+## Running the CLI Agent
+
+### From a Figma URL
+
+```bash
+python3 main.py --figma-url "https://www.figma.com/design/ABC123/MyApp?node-id=8873-76498" --release-name v2.1_login
+```
+
+### From local design files
+
+```bash
+python3 main.py "Generate test cases for my_release_v1"
+```
+
+### Interactive mode
+
+```bash
+python3 main.py
+# Then type: Generate test cases for my_release_v1
+# Or just:   my_release_v1
+```
+
+---
+
+## Slack Bot Commands
+
+The bot runs on your machine and is available to your **entire Slack workspace**. Teammates just message it — no setup needed on their end.
+
+### Trigger the bot
+
+| Where | How |
+|---|---|
+| Personal DM | Type `generate test cases` (no @mention needed) |
+| Any channel | `@QA-Agent generate test cases` |
+
+### Accepted trigger phrases (spelling mistakes are OK)
+
+```
+generate test cases
+create test cases
+genrate testcases
+creat test case
+make test cases
+build testcases
+write test cases
+```
+
+### Conversation flow
+
+```
+1. User:  generate test cases
+2. Bot:   Asks for Figma link or API key
+
+3. User:  https://www.figma.com/design/...
+4. Bot:   Asks for release name (or uses saved Figma key automatically)
+
+5. User:  v2.1_login  (or "ok" to use suggested name)
+6. Bot:   Starts generation — uploads Excel when done (~1–3 min)
+```
+
+### Figma API key memory
+
+The bot remembers each user's Figma API key by their **Slack member ID**. After the first successful entry, the key is saved to `user_store.json` and reused automatically — no need to enter it again.
+
+Keys are stored locally on the server machine, never sent to Slack or logged.
+
+---
+
+## Live Logs
+
+All bot activity is logged with timestamps. Useful for debugging.
+
+### Stream logs in real time
+
+```bash
+tail -f /tmp/qaagent-bot.log
+```
+
+### Sample log output
+
+```
+16:24:08  INFO  Bot user ID: U0AKHFPTE1J  (qaagent)
+16:24:08  INFO  ⚡️ Bolt app is running!
+16:26:55  INFO  EVENT  type=message  user=U09GDSTA9QA  text='generate test cases'
+16:26:55  INFO  MSG    is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ
+16:26:55  INFO  ROUTE  user=U09GDSTA9QA  state=IDLE  thread=None
+16:26:55  INFO  SENT   channel=D0AKE7UQKDZ  thread=top-level  ts=1773226615.716749
+16:27:28  INFO  UPDATE channel=D0AKE7UQKDZ  ts=1773226615.716749
+16:44:29  INFO  Saved Figma API key for user U09GDSTA9QA (pradip@company.com)
+16:44:30  INFO  PIPELINE START  user=U09GDSTA9QA  release=v2.1_login
+```
+
+### Filter logs by user
+
+```bash
+grep "U09GDSTA9QA" /tmp/qaagent-bot.log
+```
+
+### Filter errors only
+
+```bash
+grep "ERROR\|WARNING" /tmp/qaagent-bot.log
+```
+
+### Filter pipeline activity only
+
+```bash
+grep "PIPELINE" /tmp/qaagent-bot.log
+```
+
+---
+
+## Project Structure
+
+```
+AI-agent-Testcases-creator/
+├── main.py                      # CLI entry point
+├── slack_bot.py                 # Slack bot server (Socket Mode)
+├── config.py                    # Env vars and constants
+├── requirements.txt
+├── .env.example                 # Template — copy to .env
+├── .env                         # Your secrets (never commit)
+├── user_store.json              # Per-user Figma API keys (auto-created)
+├── CLAUDE.md                    # Claude Code agent instructions
+│
+├── Figma_Designs/               # Input: put your design files here
+│   └── <release_name>/
+│       ├── screen.json
+│       ├── flow.md
+│       └── notes.txt
+│
+├── output/                      # Output: generated Excel files
+│   └── <release_name>_test_cases.xlsx
+│
+└── tools/
+    ├── __init__.py
+    ├── figma_api.py             # Figma REST API client
+    ├── figma_analyzer.py        # Deep design analysis (states, flows, interactions)
+    ├── figma_reader.py          # Reads local .json / .md / .txt files
+    ├── testcase_generator.py    # Claude Opus 4.6 — generates test cases
+    ├── excel_writer.py          # Colour-coded Excel with Summary sheet
+    ├── slack_notifier.py        # Slack DM notifications
+    ├── user_store.py            # Persists Figma API keys per Slack user
+    └── training_examples.json  # Real-world examples used as few-shot prompts
+```
+
+---
+
+## Design File Formats
+
+### JSON — feature descriptor
 
 ```json
 {
@@ -111,7 +324,7 @@ Figma_Designs/
 }
 ```
 
-**Markdown** — Any structured `.md` file. Use headings (`##`) for sections:
+### Markdown
 
 ```markdown
 # Dashboard Screen
@@ -122,143 +335,16 @@ Figma_Designs/
 
 ## User Flows
 - Tap notification bell → panel slides in
-- Pull to refresh → data reloaded
+- Pull to refresh → data reloads
 
 ## Validation Rules
 - Stats auto-refresh every 60 seconds
 - Empty state shown when no data
 ```
 
-**Plain text** — `.txt` files with any structured description.
+### Plain text
 
----
-
-## Running the Agent
-
-### Option A — Command line argument
-
-```bash
-python3 main.py "Generate test cases for my_release_v1"
-```
-
-### Option B — Interactive mode
-
-```bash
-python3 main.py
-```
-
-Then type your command at the prompt:
-
-```
-> Generate test cases for my_release_v1
-```
-
-Or just the release name:
-
-```
-> my_release_v1
-```
-
-### Option C — Claude Code slash command (inside Claude Code CLI)
-
-```
-/generate-testcases
-```
-
-### Option D — Trigger phrase (inside Claude Code)
-
-Say:
-
-```
-Generate test cases for my_release_v1
-```
-
-Claude Code will run `python3 main.py "Generate test cases for my_release_v1"` automatically.
-
----
-
-## Output
-
-Generated files are saved to `output/`:
-
-```
-output/
-  my_release_v1_test_cases.xlsx
-```
-
-The Excel file contains:
-- **All Test Cases** sheet — every test case in one view
-- **Per-feature sheets** — one sheet per design file
-- **Summary** sheet — counts by type and priority
-
-Each test case has these columns:
-
-| Column | Description |
-|---|---|
-| Title | Short name of the test case |
-| Precondition | State required before running the test |
-| Steps | Numbered step-by-step actions |
-| Expected Result | What should happen |
-| Type | Positive / Negative / Edge Case / Validation / UI Behavior / Navigation / Boundary |
-| Priority | High / Medium / Low |
-
----
-
-## Project Structure
-
-```
-AI-agent-Testcases-creator/
-├── main.py                    # CLI entry point / orchestrator
-├── config.py                  # Environment variables and constants
-├── requirements.txt           # Python dependencies
-├── .env.example               # Environment variable template
-├── .env                       # Your actual secrets (never commit this)
-├── CLAUDE.md                  # Claude Code agent instructions
-├── Figma_Designs/             # Put your design files here
-│   └── sample_release/        # Example release folder
-│       ├── login_screen.json
-│       └── dashboard.md
-├── output/                    # Generated Excel files
-└── tools/
-    ├── __init__.py
-    ├── figma_reader.py        # Parses .json / .md / .txt design files
-    ├── testcase_generator.py  # Calls Claude Opus 4.6 with streaming
-    ├── excel_writer.py        # Builds colour-coded Excel workbook
-    └── slack_notifier.py      # Sends Slack DM or webhook notification
-```
-
----
-
-## Example Run
-
-```bash
-$ python3 main.py "Generate test cases for sample_release"
-
-  ██████   █████       ████████ ...
-  QA Automation AI Agent
-
-─────────────────── Release: sample_release ───────────────────
-
-Step 1/5 — Reading Figma designs ...
-  Found 2 feature(s)
-
-Step 2/5 — Generating test cases with Claude Opus 4.6 ...
-  Total: 74 test case(s) generated
-
-Step 3/5 — Exporting to Excel ...
-
-✅ Generation Complete
-┌─────────────────────────────────────────────────────┐
-│  Release:               sample_release              │
-│  Features Processed:    2                           │
-│  Test Cases Generated:  74                          │
-│  Excel File:            output/sample_release_...   │
-│  Time Elapsed:          42.3s                       │
-└─────────────────────────────────────────────────────┘
-
-Step 4/5 — Sending Slack notification ...
-Step 5/5 — Done! ✓
-```
+Any `.txt` file with a structured description works.
 
 ---
 
@@ -266,22 +352,21 @@ Step 5/5 — Done! ✓
 
 | Problem | Fix |
 |---|---|
-| `Claude Code CLI not found` | Run `npm install -g @anthropic-ai/claude-code` and ensure `claude` is in your PATH |
-| `No design files found` | Check that your release folder exists inside `Figma_Designs/` with at least one `.json`, `.md`, or `.txt` file |
-| `ANTHROPIC_API_KEY not set` | Add your key to `.env` |
-| Slack notification skipped | If `SLACK_TOKEN` or `SLACK_WEBHOOK_URL` is not set, Slack is silently skipped — this is expected |
-| Excel file exists prompt | Answer `y` to overwrite, or rename/delete the existing file first |
+| `SLACK_TOKEN not set` | Add `SLACK_TOKEN=xoxb-...` to `.env` |
+| `SLACK_APP_TOKEN not set` | Add `SLACK_APP_TOKEN=xapp-...` to `.env` — needed for Socket Mode |
+| Bot starts but doesn't respond in channels | Reinstall the app in Slack: OAuth & Permissions → Reinstall to Workspace |
+| Bot not responding to @mentions | Verify `app_mention` is in Event Subscriptions, then reinstall app |
+| `claude CLI not found` | Run `npm install -g @anthropic-ai/claude-code` and log in with `claude` |
+| `No design files found` | Check `Figma_Designs/<release_name>/` exists with at least one file |
+| Excel file already exists | Answer `y` to overwrite or rename the old file |
+| `ConnectionResetError` | Bot auto-reconnects — wait a few seconds and it will recover |
+| Multiple bot instances | Run `pkill -f slack_bot.py` then start fresh |
 
 ---
 
 ## Notes
 
-- Never commit your `.env` file — it contains secrets
-- Never modify files inside `Figma_Designs/` subfolders (the agent reads them as-is)
-- Generation time depends on the number of features and Claude API response time (typically 30–90 seconds)
-
-
-# Always run this bot in the terminal 
-Install as background service (so it always runs)
-
-  bash setup_bot.sh
+- Run the bot on **your machine** with your Claude Pro plan — no API charges for teammates
+- Teammates need zero setup — they just message the bot in Slack
+- Never commit `.env` or `user_store.json` — both contain secrets
+- `user_store.json` is auto-created on first use and auto-ignored by `.gitignore`

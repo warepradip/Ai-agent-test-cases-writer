@@ -27,3 +27,6 @@ env/
 # Sessions / temp
 sessions.db*
 *.db
+
+# User data (contains Figma API keys — never commit)
+user_store.json

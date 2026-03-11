@@ -58,6 +58,7 @@ from tools.figma_api import FigmaAPIClient
 from tools.figma_analyzer import FigmaAnalyzer
 from tools.testcase_generator import TestCaseGenerator
 from tools.excel_writer import ExcelWriter
+from tools.user_store import get_figma_key, save_figma_key, clear_figma_key
 
 import logging
 logging.basicConfig(
@@ -204,12 +205,12 @@ def _is_dm(channel_type: Optional[str], channel: Optional[str] = None) -> bool:
     return False
 
 
-# ── Slack reply helper ────────────────────────────────────────────────
+# ── Slack reply helpers ───────────────────────────────────────────────
 
 def _reply(client, channel: str, text: str, thread_ts: Optional[str] = None) -> Optional[str]:
     """
-    Post a message, optionally threaded.
-    Returns the ts of the sent message (used to anchor follow-up replies).
+    Post a new message, optionally threaded.
+    Returns the ts of the sent message.
     """
     kwargs: Dict[str, Any] = {"channel": channel, "text": text}
     if thread_ts:
@@ -222,6 +223,33 @@ def _reply(client, channel: str, text: str, thread_ts: Optional[str] = None) -> 
     except Exception as exc:
         log.error(f"chat_postMessage failed: {exc}")
         return None
+
+
+def _status_reply(
+    client, user: str, channel: str, text: str, thread_ts: Optional[str] = None
+) -> Optional[str]:
+    """
+    For DMs  : update the existing status message in-place so history stays clean.
+               Falls back to posting a new message if no status_ts in session.
+    For channels: always post new (threaded), same as _reply.
+    """
+    is_dm = channel.startswith("D") or _is_dm(None, channel)
+    session = _get_session(user, channel)
+    status_ts = session.get("status_ts") if is_dm else None
+
+    if status_ts:
+        try:
+            client.chat_update(channel=channel, ts=status_ts, text=text)
+            log.info(f"UPDATE channel={channel}  ts={status_ts}")
+            return status_ts
+        except Exception as exc:
+            log.warning(f"chat_update failed ({exc}), falling back to new message")
+
+    # Post new and remember ts for future updates
+    ts = _reply(client, channel, text, thread_ts)
+    if is_dm and ts:
+        _update_session(user, channel, {"status_ts": ts})
+    return ts
 
 
 # ── Event handlers ────────────────────────────────────────────────────
@@ -296,7 +324,7 @@ def handle_message(event, client, say):
 
 def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str]) -> None:
     def say(msg: str) -> None:
-        _reply(client, channel, msg, thread_ts)
+        _status_reply(client, user, channel, msg, thread_ts)
 
     session = _get_session(user, channel)
     state   = session.get("state", IDLE)
@@ -309,6 +337,7 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
                 "state":     WAITING_FIGMA_SOURCE,
                 "channel":   channel,
                 "thread_ts": thread_ts,   # None for DMs, msg ts for channels
+                "status_ts": None,        # reset so new session gets a fresh message
             })
             say(ASK_SOURCE)
         else:
@@ -353,26 +382,48 @@ def _handle_figma_source(
 
         node_id      = FigmaAPIClient.extract_node_id(figma_url)
         release_name = FigmaAPIClient.extract_release_name(figma_url)
+        node_hint    = f"\n• Frame node: `{node_id}`" if node_id else ""
 
-        # Store all context and ask for release name before proceeding
-        env_key = os.getenv("FIGMA_API_KEY", "")
+        # Priority: org env key → saved user key → ask for key
+        api_key = (
+            os.getenv("FIGMA_API_KEY", "")
+            or get_figma_key(user)
+            or ""
+        )
+
+        # Store URL details in session
         _update_session(user, channel, {
-            "state":            WAITING_RELEASE_NAME,
             "pending_file_key": file_key,
             "pending_url":      figma_url,
             "pending_node_id":  node_id,
-            "pending_api_key":  env_key,
             "suggested_name":   release_name,
         })
-        node_hint = f"\n• Frame node: `{node_id}`" if node_id else ""
-        say(
-            f"✅ *Figma file detected!*\n\n"
-            f"• File key: `{file_key}`{node_hint}\n"
-            f"• Suggested release name: `{release_name}`\n\n"
-            f"What would you like to call this release?\n"
-            f"_(Reply with a name like `v2.1_login` or `sprint_15_checkout`, "
-            f"or just reply `ok` to use the suggested name)_"
-        )
+
+        if api_key:
+            # API key available (org or saved) — go straight to release name
+            _update_session(user, channel, {
+                "state":           WAITING_RELEASE_NAME,
+                "pending_api_key": api_key,
+            })
+            key_note = "_(using your saved Figma key)_" if not os.getenv("FIGMA_API_KEY") else ""
+            say(
+                f"✅ *Figma file detected!* {key_note}\n\n"
+                f"• File key: `{file_key}`{node_hint}\n"
+                f"• Suggested release name: `{release_name}`\n\n"
+                f"What would you like to call this release?\n"
+                f"_(Reply with a name like `v2.1_login` or just `ok` to use the suggested name)_"
+            )
+        else:
+            # No API key — ask once, it'll be saved for future sessions
+            _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE})
+            say(
+                f"✅ *Figma link received!*\n\n"
+                f"• File key: `{file_key}`{node_hint}\n"
+                f"• Suggested release name: `{release_name}`\n\n"
+                f"I need your *Figma API key* to fetch this design. "
+                f"_I'll save it so you won't need to enter it again._"
+            )
+            _send_api_key_button(client, channel, user, thread_ts)
         return
 
     # ── Case 2: Figma API key via secure button (FIX #3) ──────────────
@@ -521,7 +572,7 @@ def handle_modal_submission(ack, body, client) -> None:
     thread_ts: Optional[str] = parts[2] if len(parts) > 2 and parts[2] else None
 
     def say(text: str) -> None:
-        _reply(client, channel, text, thread_ts)
+        _status_reply(client, user, channel, text, thread_ts)
 
     if not api_key:
         say("❌ No API key received. Please try the button again.")
@@ -539,6 +590,11 @@ def handle_modal_submission(ack, body, client) -> None:
             "_(Figma → Account Settings → Personal Access Tokens)_"
         )
         return
+
+    # Save verified key against Slack member ID so user never has to enter it again
+    display_name = me.get("email") or me.get("handle") or ""
+    save_figma_key(user, api_key, display_name)
+    log.info(f"Saved Figma API key for user {user} ({display_name})")
 
     session = _get_session(user, channel)
     pending_key = session.get("pending_file_key")
