@@ -12,10 +12,9 @@ Figma URL / Design Files  →  Claude Opus 4.6  →  Excel (.xlsx)  →  Slack U
 
 - [Prerequisites](#prerequisites)
 - [Setup](#setup)
-- [Slack Bot — Quick Reference](#slack-bot--quick-reference)
+- [Bot Management — Start / Stop / Restart / Logs](#bot-management)
 - [Running the CLI Agent](#running-the-cli-agent)
 - [Slack Bot Commands](#slack-bot-commands)
-- [Live Logs](#live-logs)
 - [Project Structure](#project-structure)
 - [Design File Formats](#design-file-formats)
 - [Troubleshooting](#troubleshooting)
@@ -92,16 +91,42 @@ After any scope/event change → **OAuth & Permissions → Reinstall to Workspac
 
 ---
 
-## Slack Bot — Quick Reference
+## Bot Management
 
-### Start the bot
+> **All commands must be run from the project directory:**
+> ```bash
+> cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
+> ```
+
+---
+
+### Quick Reference
+
+| Task | Command |
+|---|---|
+| Start bot (foreground) | `python3 slack_bot.py` |
+| Start bot (background) | `nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 & echo "PID: $!"` |
+| Check if running | `pgrep -fl slack_bot.py` |
+| Stop bot | `pkill -f slack_bot.py` |
+| Restart bot | `pkill -f slack_bot.py && sleep 1 && nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 & echo "PID: $!"` |
+| Live logs | `tail -f /tmp/qaagent-bot.log` |
+| Last 50 log lines | `tail -50 /tmp/qaagent-bot.log` |
+| Filter errors | `grep "ERROR\|WARNING" /tmp/qaagent-bot.log` |
+| Filter pipeline | `grep "PIPELINE" /tmp/qaagent-bot.log` |
+| Kill duplicate instances | `pkill -f slack_bot.py` (kills all), then start once |
+
+---
+
+### 1. Start the Bot
+
+**Option A — Foreground** (you see logs directly in terminal, bot stops when terminal closes):
 
 ```bash
 cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
 python3 slack_bot.py
 ```
 
-### Start in background (keeps running after terminal closes)
+**Option B — Background with logs** (bot keeps running after terminal closes, recommended):
 
 ```bash
 cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
@@ -109,40 +134,133 @@ nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
 echo "Bot PID: $!"
 ```
 
-### Stop the bot
+You should see:
+```
+Bot PID: 12345
+```
+
+The bot is now running in the background. Close the terminal — it stays alive.
+
+---
+
+### 2. Check if the Bot is Running
+
+```bash
+pgrep -fl slack_bot.py
+```
+
+**Running — you will see output like:**
+```
+92345 /usr/bin/python3 slack_bot.py
+```
+
+**Not running — you will see:**
+```
+(no output)
+```
+
+**Duplicate instances detected — if you see multiple lines:**
+```
+4889 /usr/bin/python3 slack_bot.py
+6379 /usr/bin/python3 slack_bot.py
+7504 /usr/bin/python3 slack_bot.py
+```
+Kill all and start fresh (see section below).
+
+---
+
+### 3. Stop the Bot
 
 ```bash
 pkill -f slack_bot.py
 ```
 
-### Restart the bot
+Verify it stopped:
+```bash
+pgrep -fl slack_bot.py || echo "Bot stopped"
+```
+
+---
+
+### 4. Restart the Bot
 
 ```bash
-pkill -f slack_bot.py && sleep 1
+pkill -f slack_bot.py
+sleep 1
 cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
 nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
 echo "Bot PID: $!"
 ```
 
-### Check if bot is running
+---
+
+### 5. Kill Duplicate Instances
+
+If you accidentally started the bot multiple times, `pkill` kills all of them at once:
 
 ```bash
-pgrep -f slack_bot.py && echo "Running" || echo "Not running"
+pkill -f slack_bot.py
+sleep 1
+# Confirm all gone
+pgrep -fl slack_bot.py || echo "All instances stopped"
+# Start one clean instance
+nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
+echo "Bot PID: $!"
 ```
 
-### View live logs
+---
+
+### 6. View Live Logs
+
+Stream logs in real time (press `Ctrl+C` to stop watching):
 
 ```bash
 tail -f /tmp/qaagent-bot.log
 ```
 
-### View last 50 log lines
+View last 50 lines:
 
 ```bash
 tail -50 /tmp/qaagent-bot.log
 ```
 
-### Clear logs and restart fresh
+View all logs from the beginning:
+
+```bash
+cat /tmp/qaagent-bot.log
+```
+
+---
+
+### 7. Filter Logs
+
+Filter by a specific user (replace with the actual Slack member ID):
+
+```bash
+grep "U09GDSTA9QA" /tmp/qaagent-bot.log
+```
+
+Show only errors and warnings:
+
+```bash
+grep "ERROR\|WARNING" /tmp/qaagent-bot.log
+```
+
+Show only pipeline activity (test case generation events):
+
+```bash
+grep "PIPELINE" /tmp/qaagent-bot.log
+```
+
+Show only file uploads:
+
+```bash
+grep "UPLOAD\|upload" /tmp/qaagent-bot.log
+```
+
+---
+
+### 8. Clear Logs and Restart Fresh
 
 ```bash
 pkill -f slack_bot.py
@@ -151,6 +269,38 @@ cd "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator"
 nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &
 tail -f /tmp/qaagent-bot.log
 ```
+
+---
+
+### Sample Log Output
+
+```
+13:43:29  INFO   Bot user ID: U0AKHFPTE1J  (qaagent)
+13:43:30  INFO   ⚡️ Bolt app is running!
+13:43:30  INFO   A new session has been established
+16:26:55  INFO   EVENT  type=message  user=U09GDSTA9QA  text='generate test cases'
+16:26:55  INFO   ROUTE  user=U09GDSTA9QA  state=IDLE
+16:27:28  INFO   Saved Figma API key for user U09GDSTA9QA
+16:44:30  INFO   PIPELINE START  user=U09GDSTA9QA  release=v3.4.0  file=8RJ9EQC
+16:44:31  INFO   ✅ Design analysed: Our App  →  50 components
+16:47:10  INFO   PIPELINE END  duration=160s  test_cases=48
+16:47:12  INFO   UPLOAD SUCCESS  file=v340_Ready_for_DEV_test_cases.xlsx
+```
+
+---
+
+### Why Did the Bot Stop?
+
+The bot runs as a regular process on your Mac. It stops when:
+
+| Cause | Fix |
+|---|---|
+| You closed the terminal window | Use background mode (`nohup ... &`) instead of foreground |
+| Mac restarted or shut down | Start the bot again after boot |
+| A Python error crashed the bot | Check logs: `tail -50 /tmp/qaagent-bot.log`, fix the error, restart |
+| Slack connection dropped | Bot auto-reconnects — if it doesn't, restart it |
+
+> The bot does **NOT** stop when your laptop sleeps (lid closed) as long as it was started in background mode and Power Nap / network access during sleep is enabled in macOS System Settings → Battery.
 
 ---
 
@@ -219,50 +369,6 @@ write test cases
 The bot remembers each user's Figma API key by their **Slack member ID**. After the first successful entry, the key is saved to `user_store.json` and reused automatically — no need to enter it again.
 
 Keys are stored locally on the server machine, never sent to Slack or logged.
-
----
-
-## Live Logs
-
-All bot activity is logged with timestamps. Useful for debugging.
-
-### Stream logs in real time
-
-```bash
-tail -f /tmp/qaagent-bot.log
-```
-
-### Sample log output
-
-```
-16:24:08  INFO  Bot user ID: U0AKHFPTE1J  (qaagent)
-16:24:08  INFO  ⚡️ Bolt app is running!
-16:26:55  INFO  EVENT  type=message  user=U09GDSTA9QA  text='generate test cases'
-16:26:55  INFO  MSG    is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ
-16:26:55  INFO  ROUTE  user=U09GDSTA9QA  state=IDLE  thread=None
-16:26:55  INFO  SENT   channel=D0AKE7UQKDZ  thread=top-level  ts=1773226615.716749
-16:27:28  INFO  UPDATE channel=D0AKE7UQKDZ  ts=1773226615.716749
-16:44:29  INFO  Saved Figma API key for user U09GDSTA9QA (pradip@company.com)
-16:44:30  INFO  PIPELINE START  user=U09GDSTA9QA  release=v2.1_login
-```
-
-### Filter logs by user
-
-```bash
-grep "U09GDSTA9QA" /tmp/qaagent-bot.log
-```
-
-### Filter errors only
-
-```bash
-grep "ERROR\|WARNING" /tmp/qaagent-bot.log
-```
-
-### Filter pipeline activity only
-
-```bash
-grep "PIPELINE" /tmp/qaagent-bot.log
-```
 
 ---
 
@@ -352,6 +458,9 @@ Any `.txt` file with a structured description works.
 
 | Problem | Fix |
 |---|---|
+| **Bot not responding at all** | Check if it's running: `pgrep -fl slack_bot.py` — if nothing, start it with `nohup python3 slack_bot.py > /tmp/qaagent-bot.log 2>&1 &` |
+| **Multiple bot instances running** | `pkill -f slack_bot.py` kills all, then start one fresh instance |
+| **Bot stopped after laptop sleep / terminal closed** | Always start with `nohup ... &` for background mode; foreground mode (`python3 slack_bot.py`) stops when terminal closes |
 | `SLACK_TOKEN not set` | Add `SLACK_TOKEN=xoxb-...` to `.env` |
 | `SLACK_APP_TOKEN not set` | Add `SLACK_APP_TOKEN=xapp-...` to `.env` — needed for Socket Mode |
 | Bot starts but doesn't respond in channels | Reinstall the app in Slack: OAuth & Permissions → Reinstall to Workspace |
@@ -360,7 +469,7 @@ Any `.txt` file with a structured description works.
 | `No design files found` | Check `Figma_Designs/<release_name>/` exists with at least one file |
 | Excel file already exists | Answer `y` to overwrite or rename the old file |
 | `ConnectionResetError` | Bot auto-reconnects — wait a few seconds and it will recover |
-| Multiple bot instances | Run `pkill -f slack_bot.py` then start fresh |
+| Check error details | `tail -50 /tmp/qaagent-bot.log` or `grep "ERROR" /tmp/qaagent-bot.log` |
 
 ---
 

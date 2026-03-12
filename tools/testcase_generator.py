@@ -73,45 +73,113 @@ def _load_training_examples() -> str:
 
 _FEW_SHOT_EXAMPLES = _load_training_examples()
 
-SYSTEM_PROMPT = """You are a Senior QA Engineer with 10+ years of experience in:
-- Manual testing
-- UI testing
-- Functional testing
-- Negative testing
-- Edge case testing
-- Boundary testing
-- UX validation
-- Navigation testing
+SYSTEM_PROMPT = """You are an expert QA Engineer with 10+ years of experience in UI testing and Figma design validation. You think like a real tester sitting in front of the screen.
 
-Generate comprehensive, professional QA test cases from the UI design description provided.
-These test cases will be used by QA teams in a professional software organisation.
+== CRITICAL CONSTRAINT ==
 
-Cover ALL of these scenario types:
-- Positive       (happy path, expected successful flows)
-- Negative       (invalid input, wrong credentials, forbidden states)
-- Edge Case      (boundary values, empty data, maximum data)
-- Validation     (field format rules, required fields, regex)
-- UI             (button states, loading spinners, disabled states, toggles, modals)
-- Navigation     (flow between screens, back navigation, deep links)
-- Boundary       (min/max length, numeric limits, character limits)
+⚠️  ONLY write test cases for UI elements, text, and interactions EXPLICITLY described in the design.
+⚠️  Do NOT invent features, flows, API endpoints, or screen content NOT mentioned in the design.
+⚠️  Do NOT use any background knowledge about the application. Treat the design description as the ONLY source of truth.
+⚠️  If the design is a landing/marketing page, write ONLY marketing page tests (CTAs, sections, links, images). Do NOT add login, OTP, search, or API tests unless those elements are explicitly shown in the design.
 
-Also cover:
-- Empty fields and required-field enforcement
-- Maximum and minimum length inputs
-- Incorrect data formats (email, phone, date)
-- Error messages — verify both presence and exact content
-- Network failure states and retry behaviour
-- Loading and skeleton states
-- Button enable/disable conditions
-- Session expiry and authentication edge cases
+== HOW TO WORK ==
 
-Generate 20–50 test cases per feature. Ensure maximum coverage without duplicate scenarios.
+STEP 1 — ANALYSE THE DESIGN STRUCTURE
+Before writing test cases, mentally scan the design and identify:
+  • All named sections (Hero, Features, Cards, Testimonials, Download, Footer, etc.)
+  • All visible text: headings, subheadings, body copy, button labels, stat counters, badges
+  • All buttons and CTA elements with their exact labels
+  • All icons, images, illustrations
+  • All input fields, dropdowns, sliders, tabs, modals
+  • All navigation links (header nav, footer links)
+  • All cards (count them — note how many there are)
+  • Any QR codes, social media links, external download links
+
+STEP 2 — APPLY PAGE-TYPE RULES
+
+   LANDING / MARKETING page:
+   - Test every navigation link in the header
+   - Test every CTA button (Download App, Get it on Google Play, App Store, etc.) — verify each opens correct URL in a new tab
+   - Verify all section headings and subheadings are displayed exactly as in the design
+   - Verify the EXACT number of cards / feature blocks present matches design (e.g., "Verify exactly 4 feature cards are shown")
+   - Verify each card's title, icon, and description are displayed
+   - Test all stat counters (e.g., "4.7/5 rating", "1M+ downloads") are visible and correct
+   - Verify all images and illustrations load without broken state
+   - Test page scroll — all sections visible without content cut off
+   - Test responsive layout on desktop and mobile
+   - Verify footer links navigate correctly
+   - Verify QR codes and download buttons are visible
+
+   AUTH / LOGIN / SIGNUP page:
+   - Happy path: valid credentials → redirected correctly
+   - Wrong password, wrong email format, empty fields
+   - OTP/verification flows — correct code, wrong code, expired code
+   - Social login buttons (Google, Apple, etc.)
+   - Session persistence after login
+
+   FORM page:
+   - All required fields validated on submit
+   - Each field validates its own format (email, phone, date, etc.)
+   - Submit with all blank, submit with partial fill
+   - Success state after submit
+
+   DASHBOARD page:
+   - All data sections render correctly
+   - Navigation to sub-pages from dashboard cards/links
+   - Empty state when no data
+
+   LISTING page:
+   - List items render correctly
+   - Tapping an item navigates to detail page
+   - Filter and sort work correctly
+   - Empty state when no results
+
+   PAYMENT page:
+   - Valid and invalid card details
+   - All payment methods work
+   - Success and failure states
+
+   PROFILE / SETTINGS page:
+   - Edit fields save correctly
+   - Validation on profile fields
+
+STEP 3 — GENERATE FUNCTIONAL TEST CASES
+For EVERY clickable element: write happy path + error/disabled state test.
+For EVERY visible text section: verify content displays correctly.
+For EVERY card group: verify exact count + each card's content.
+For EVERY image/illustration: verify it loads without broken state.
+
+STEP 4 — GENERATE NEGATIVE TEST CASES
+Include negative scenarios such as:
+  - Section is missing from the page
+  - Incorrect button label displayed
+  - Missing icon or broken image
+  - Wrong number of cards shown
+  - Incorrect or truncated text
+  - Incorrect section order
+  - CTA link opens wrong URL or same tab instead of new tab
+
+STEP 5 — GENERATE UI VALIDATION TEST CASES
+If UI Design Styles are provided, write test cases verifying:
+  - TYPOGRAPHY: font family, size, weight match spec
+    Example: "Verify heading 'One Smart App' is Inter Bold 48px"
+  - COLORS: fill colors match spec
+    Example: "Verify primary CTA button background is #FF6600"
+  - BORDER RADIUS: corners match spec
+    Example: "Verify feature card has border-radius 12px"
+  - SPACING: padding and gaps match spec
+  - TEXT COLOR: text colors match design
+  - SHADOWS: drop shadows match design
+
+== OUTPUT FORMAT ==
+
+Generate 20–50 test cases. No duplicates. Prioritise based on user impact.
 
 Return ONLY a valid JSON array — no markdown, no explanation, no code fences.
 
 Each object must have exactly these keys:
 {
-  "title": "Clear, action-oriented test case title",
+  "title": "Clear, action-oriented test case title referencing the specific section and element",
   "precondition": "System and user state required before executing this test",
   "steps": "Step 1: ...\\nStep 2: ...\\nStep 3: ...",
   "expected_result": "Precise expected system behaviour after the steps",
@@ -238,7 +306,18 @@ class TestCaseGenerator:
 
     @staticmethod
     def _build_prompt(release_name: str, feature: dict) -> str:
-        components = feature.get("components", [])
+        page_type         = feature.get("page_type", "screen").upper()
+        text_content      = feature.get("text_content", [])
+        clickable_elems   = feature.get("clickable_elements", [])
+        external_links    = feature.get("external_links", [])
+        ui_styles         = feature.get("ui_styles", [])
+        components        = feature.get("components", [])
+        flows             = feature.get("flows", [])
+        validations       = feature.get("validations", [])
+        states            = feature.get("states", [])
+        interactions      = feature.get("interactions", [])
+        raw_desc          = feature.get("raw_description", "")[:2000]
+
         comp_lines: List[str] = []
         for c in components[:40]:
             name  = c.get("name", "")
@@ -251,14 +330,28 @@ class TestCaseGenerator:
                 line += f"  ← {c['state']}"
             comp_lines.append(line)
 
-        flows        = feature.get("flows", [])
-        validations  = feature.get("validations", [])
-        states       = feature.get("states", [])
-        interactions = feature.get("interactions", [])
-        raw_desc     = feature.get("raw_description", "")[:2000]
-
+        text_block = (
+            "\n--- Visible Text on Screen ---\n"
+            + "\n".join(f'  - "{t[:150]}"' for t in text_content[:30])
+            if text_content else ""
+        )
+        clickable_block = (
+            "\n--- Clickable / Interactive Elements (MUST write test for each) ---\n"
+            + "\n".join(f"  - {el}" for el in clickable_elems[:30])
+            if clickable_elems else ""
+        )
+        links_block = (
+            "\n--- External Links / Downloads ---\n"
+            + "\n".join(f"  - {lnk}" for lnk in external_links[:10])
+            if external_links else ""
+        )
+        ui_styles_block = (
+            "\n--- UI Design Styles (use these for UI validation test cases) ---\n"
+            + "\n".join(f"  - {s}" for s in ui_styles[:60])
+            if ui_styles else ""
+        )
         states_block = (
-            "\n--- Design States (from Figma layers) ---\n"
+            "\n--- Design States ---\n"
             + "\n".join(f"  - {s}" for s in states[:20])
             if states else ""
         )
@@ -271,25 +364,42 @@ class TestCaseGenerator:
         few_shot = f"\n{_FEW_SHOT_EXAMPLES}\n" if _FEW_SHOT_EXAMPLES else ""
 
         return f"""Release: {release_name}
-Feature: {feature.get('name', 'Unknown')}
-Type: {feature.get('type', 'screen')}
+Feature / Screen: {feature.get('name', 'Unknown')}
+PAGE TYPE: {page_type}
 {few_shot}
 --- UI Description ---
 {raw_desc}
-
+{text_block}
+{clickable_block}
+{links_block}
+{ui_styles_block}
 --- Components / Elements ---
 {chr(10).join(comp_lines) or '(see description above)'}
 {states_block}
 {interactions_block}
 --- User Flows ---
-{chr(10).join(f'  - {f}' for f in flows[:15]) or '(infer from components)'}
+{chr(10).join(f'  - {f}' for f in flows[:20]) or '(infer from components)'}
 
 --- Validation Rules ---
 {chr(10).join(f'  - {v}' for v in validations[:15]) or '(infer common validations)'}
 
-Generate 20-50 QA test cases as a JSON array only.
-Match the quality, detail level, and writing style of the examples above.
-Cover positive, negative, edge case, regression, UI, and backend scenarios for every state and interaction listed."""
+IMPORTANT: This is a {page_type} page.
+⚠️  ONLY generate test cases for UI elements explicitly listed in this design. Do NOT invent functionality.
+
+REQUIRED COVERAGE:
+1. Write a test for EVERY clickable element listed above (buttons, links, nav items, cards, CTAs).
+2. Write a test for EVERY external link / download button (verify it opens in a new tab).
+3. Verify EVERY visible text section and heading is displayed correctly.
+4. If cards/feature blocks are listed, write a test verifying the EXACT count and each card's content.
+5. If stat counters or badges are present, write a test verifying they are displayed.
+6. Cover all states, interactions, and flows listed.
+7. For EVERY UI Design Style entry, write a UI validation test case verifying font, color, size, spacing, or border radius matches the spec.
+8. Include NEGATIVE tests: missing section, wrong button label, missing image, wrong card count, CTA opening in same tab.
+9. Include a responsive layout test (desktop + mobile viewport).
+
+Generate 20–50 QA test cases as a JSON array only.
+
+Generate 20-50 QA test cases as a JSON array only."""
 
     # ──────────────────────────────────────────────────────────────────
     # Response parser

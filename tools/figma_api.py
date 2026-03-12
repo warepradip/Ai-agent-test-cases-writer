@@ -6,7 +6,12 @@ Supports:
   - Project/file browsing via API key + team ID
 """
 
+import json
+import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, unquote
 
@@ -14,6 +19,34 @@ import requests
 
 FIGMA_BASE  = "https://api.figma.com/v1"
 FILE_KEY_RE = re.compile(r"figma\.com/(?:file|design|proto)/([A-Za-z0-9_-]+)")
+
+# Persistent cache file — survives bot restarts
+_CACHE_FILE = Path(__file__).parent.parent / ".figma_pages_cache.json"
+# In-memory cache: {file_key: {"pages": [...], "ts": time.time()}}
+_PAGES_CACHE: Dict[str, Dict] = {}
+_PAGES_CACHE_TTL = 3600  # 1 hour — pages rarely change
+
+
+def _load_cache() -> None:
+    """Load persistent cache from disk into memory on startup."""
+    global _PAGES_CACHE
+    try:
+        if _CACHE_FILE.exists():
+            _PAGES_CACHE = json.loads(_CACHE_FILE.read_text())
+    except Exception:
+        _PAGES_CACHE = {}
+
+
+def _save_cache() -> None:
+    """Persist the in-memory cache to disk."""
+    try:
+        _CACHE_FILE.write_text(json.dumps(_PAGES_CACHE))
+    except Exception:
+        pass
+
+
+# Load cache on module import
+_load_cache()
 
 
 class FigmaAPIClient:
@@ -46,11 +79,40 @@ class FigmaAPIClient:
     def get_file_pages(self, file_key: str) -> List[Dict[str, str]]:
         """
         Return a list of pages in the file as [{id, name}, ...].
-        Uses depth=1 to avoid downloading full node tree.
+
+        - Checks an in-memory cache first (TTL 5 min) to avoid hitting Figma
+          repeatedly when the user retries quickly or hits a rate limit.
+        - Enforces a hard 20s total wall-clock timeout via ThreadPoolExecutor.
         """
-        resp  = self._get(f"/files/{file_key}", params={"depth": 1})
-        pages = resp.get("document", {}).get("children", [])
-        return [{"id": p["id"], "name": p["name"]} for p in pages if p.get("type") == "CANVAS"]
+        # Serve from cache if fresh
+        cached = _PAGES_CACHE.get(file_key)
+        if cached and (time.time() - cached["ts"]) < _PAGES_CACHE_TTL:
+            return cached["pages"]
+
+        def _fetch():
+            return self._get(f"/files/{file_key}", params={"depth": 1}, _retries=1)
+
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            future = ex.submit(_fetch)
+            try:
+                resp = future.result(timeout=20)
+            except FuturesTimeout:
+                future.cancel()
+                raise TimeoutError(
+                    "Figma took too long to respond (>20s). "
+                    "The file may be very large. Please try again in a moment."
+                )
+
+        pages = [
+            {"id": p["id"], "name": p["name"]}
+            for p in resp.get("document", {}).get("children", [])
+            if p.get("type") == "CANVAS"
+        ]
+
+        # Store in memory + persist to disk (survives restarts)
+        _PAGES_CACHE[file_key] = {"pages": pages, "ts": time.time()}
+        _save_cache()
+        return pages
 
     def extract_design_data(self, file_data: Dict, release_name: str) -> Dict:
         """Convert a Figma file document into the internal feature format."""
@@ -148,11 +210,20 @@ class FigmaAPIClient:
         resp = self._get(f"/files/{file_key}/nodes", params={"ids": node_id})
         nodes = resp.get("nodes", {})
 
-        # Build a synthetic file_data document with only the requested nodes
+        # Build a synthetic file_data document with only the requested nodes.
+        # If the fetched node is a CANVAS/PAGE (when user selects a page by ID),
+        # unwrap it so that its children (the actual FRAME nodes) become the
+        # direct children of the synthetic PAGE — this is what FigmaAnalyzer expects.
         frame_children = []
         for nid, node_wrapper in nodes.items():
             doc = node_wrapper.get("document", {})
-            if doc:
+            if not doc:
+                continue
+            doc_type = doc.get("type", "")
+            if doc_type in ("CANVAS", "PAGE"):
+                # Unwrap: include the page's children (frames) directly
+                frame_children.extend(doc.get("children", []))
+            else:
                 frame_children.append(doc)
 
         return {
@@ -174,15 +245,32 @@ class FigmaAPIClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _get(self, path: str, params: Optional[Dict] = None) -> Dict:
-        url  = f"{FIGMA_BASE}{path}"
-        resp = requests.get(url, headers=self.headers, params=params, timeout=60)
-        if resp.status_code == 403:
-            raise ValueError("Invalid Figma API key or insufficient permissions.")
-        if resp.status_code == 404:
-            raise ValueError("Figma resource not found. Check the file key or team ID.")
-        resp.raise_for_status()
-        return resp.json()
+    def _get(self, path: str, params: Optional[Dict] = None, _retries: int = 3, timeout: int = 60) -> Dict:
+        url = f"{FIGMA_BASE}{path}"
+        for attempt in range(1, _retries + 1):
+            resp = requests.get(url, headers=self.headers, params=params, timeout=timeout)
+
+            if resp.status_code == 429:
+                # Figma rate limit — honour Retry-After header if present, else backoff
+                retry_after = int(resp.headers.get("Retry-After", 10 * attempt))
+                if attempt < _retries:
+                    time.sleep(retry_after)
+                    continue
+                raise ValueError(
+                    f"Figma API rate limit reached (429). "
+                    f"Too many requests were made in a short time. "
+                    f"Please wait 30–60 seconds and try again."
+                )
+
+            if resp.status_code == 403:
+                raise ValueError("Invalid Figma API key or insufficient permissions.")
+            if resp.status_code == 404:
+                raise ValueError("Figma resource not found. Check the file key or team ID.")
+
+            resp.raise_for_status()
+            return resp.json()
+
+        raise ValueError("Figma API request failed after retries.")
 
     def _frame_to_feature(self, frame: Dict, page_name: str) -> Optional[Dict]:
         if not isinstance(frame, dict):

@@ -399,30 +399,14 @@ def _process_figma_pat(
 
     pending_key = session.get("pending_file_key")
     if pending_key:
-        node_id      = session.get("pending_node_id")
-        release_name = session.get("release_name")
-        suggested    = session.get("suggested_name") or FigmaAPIClient.extract_release_name(session.get("pending_url", ""))
-        node_hint    = f"\n• Frame node: `{node_id}`" if node_id else ""
-
-        if release_name:
-            # Release name already set — go straight to generation
-            _update_session(user, channel, {"state": GENERATING, "pending_api_key": api_key})
-            say(
-                f"✅ *Figma token verified!* Starting generation...\n\n"
-                f"• Release: `{release_name}`{node_hint}\n\n"
-                f"_This takes 1–3 minutes. I'll upload the Excel file when done._"
-            )
-            _launch_pipeline(client, channel, user, pending_key, release_name, api_key, thread_ts, node_id)
-        else:
-            # No release name yet — fetch pages so user can pick
-            _update_session(user, channel, {"pending_api_key": api_key, "suggested_name": suggested})
-            say(f"✅ *Figma token verified!*\n• File key: `{pending_key}`{node_hint}\n\n_Fetching pages..._")
-            if not _ask_page_selection(say, user, channel, pending_key, api_key):
-                _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
-                say(
-                    f"What would you like to call this release?\n"
-                    f"_(Reply with a name like `v2.1_login` or just `ok` to use `{suggested}`)_"
-                )
+        suggested = session.get("suggested_name") or FigmaAPIClient.extract_release_name(session.get("pending_url", ""))
+        _update_session(user, channel, {"pending_api_key": api_key, "suggested_name": suggested})
+        say(f"✅ *Figma token verified!*\n• File key: `{pending_key}`\n\n_Fetching pages..._")
+        threading.Thread(
+            target=_ask_page_selection_bg,
+            args=(client, say, user, channel, pending_key, api_key, suggested, None),
+            daemon=True,
+        ).start()
     else:
         name = me.get("name", "there")
         _update_session(user, channel, {"state": WAITING_TEAM_ID, "api_key": api_key})
@@ -477,21 +461,12 @@ def _handle_figma_source(
             key_note = "_(using your saved Figma key)_" if not os.getenv("FIGMA_API_KEY") else ""
             _update_session(user, channel, {"pending_api_key": api_key})
             say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`{node_hint}\n\n_Fetching pages..._")
-            # If user already specified a frame (node-id in URL), skip page selection
-            if node_id:
-                _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
-                say(
-                    f"What would you like to call this release?\n"
-                    f"_(Reply with a name like `v2.1_login` or just `ok` to use `{release_name}`)_"
-                )
-            else:
-                if not _ask_page_selection(say, user, channel, file_key, api_key):
-                    # Fallback: single page or fetch error → ask for name
-                    _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
-                    say(
-                        f"What would you like to call this release?\n"
-                        f"_(Reply with a name or just `ok` to use `{release_name}`)_"
-                    )
+            # Run in background so the event handler returns immediately
+            threading.Thread(
+                target=_ask_page_selection_bg,
+                args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
+                daemon=True,
+            ).start()
         else:
             # No API key — ask once, it'll be saved for future sessions
             _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE})
@@ -693,6 +668,76 @@ def handle_modal_submission(ack, body, client) -> None:
     _process_figma_pat(client, say, user, channel, api_key, thread_ts, session)
 
 
+def _ask_page_selection_bg(
+    client, say, user: str, channel: str, file_key: str, api_key: str,
+    release_name: str, thread_ts: Optional[str]
+) -> None:
+    """
+    Background version of page selection fetch.
+    Runs in a separate thread so it never blocks the Bolt event handler.
+    """
+    log.info(f"PAGE_FETCH START  user={user}  file={file_key}")
+    try:
+        figma = FigmaAPIClient(api_key)
+        pages = figma.get_file_pages(file_key)
+        log.info(f"PAGE_FETCH OK  user={user}  pages={len(pages)}")
+    except Exception as exc:
+        log.error(f"PAGE_FETCH ERROR  user={user}  error={exc}")
+        err_str = str(exc)
+        if "429" in err_str or "rate limit" in err_str.lower():
+            say(
+                f"⚠️ *Figma API limit reached for today.*\n\n"
+                f"Too many requests were made to Figma today, so your API token's daily quota is exhausted.\n\n"
+                f"*You have two options:*\n\n"
+                f"*Option 1 — Try again tomorrow* _(limit resets daily)_\n"
+                f"Your token quota will automatically reset. Just try again tomorrow.\n\n"
+                f"*Option 2 — Generate a new Figma token now* _(takes 60 seconds)_\n"
+                f"1. Open <https://www.figma.com|figma.com> → click your profile picture → *Settings*\n"
+                f"2. Scroll to *Personal Access Tokens* → click *Generate new token*\n"
+                f"3. Give it any name (e.g. `QA Agent 2`) → copy the `figd_...` token\n"
+                f"4. Paste the new token here in chat — I'll save it automatically ✅"
+            )
+        elif "timed out" in err_str.lower() or "timeout" in err_str.lower() or "20s" in err_str:
+            say(f"⏳ *Figma is taking too long to respond.*\n\nThe file may be very large. Please wait a moment and try again.")
+        else:
+            say(f"❌ Could not fetch file pages.\n\nError: `{err_str[:200]}`")
+        _clear_session(user, channel)
+        return
+
+    if not pages:
+        log.warning(f"PAGE_FETCH no pages found  user={user}")
+        _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
+        say(
+            f"What would you like to call this release?\n"
+            f"_(Reply with a name or just `ok` to use `{release_name}`)_"
+        )
+        return
+
+    if len(pages) == 1:
+        # Only one page — auto-select
+        _update_session(user, channel, {
+            "state":          WAITING_RELEASE_NAME,
+            "selected_page":  pages[0],
+            "suggested_name": _sanitize_release_name(pages[0]["name"]),
+        })
+        say(
+            f"What would you like to call this release?\n"
+            f"_(Reply with a name or just `ok` to use `{_sanitize_release_name(pages[0]['name'])}`)_"
+        )
+        return
+
+    _update_session(user, channel, {"state": WAITING_PAGE, "pages": pages})
+
+    lines = [
+        "📄 *This file has multiple pages (releases):*\n\n"
+        "Which page do you want to generate test cases for?\n"
+        "Reply with the *number*:\n"
+    ]
+    for idx, page in enumerate(pages, 1):
+        lines.append(f"*{idx}.* {page['name']}")
+    say("\n".join(lines))
+
+
 def _ask_page_selection(
     say, user: str, channel: str, file_key: str, api_key: str
 ) -> bool:
@@ -701,10 +746,13 @@ def _ask_page_selection(
     Stores pages in session and sets state to WAITING_PAGE.
     Returns True if pages were found, False if only one page (auto-select).
     """
+    log.info(f"PAGE_FETCH START  user={user}  file={file_key}")
     try:
         figma = FigmaAPIClient(api_key)
         pages = figma.get_file_pages(file_key)
+        log.info(f"PAGE_FETCH OK  user={user}  pages={len(pages)}")
     except Exception as exc:
+        log.error(f"PAGE_FETCH ERROR  user={user}  error={exc}")
         say(f"❌ Could not fetch file pages.\n\nError: `{exc}`")
         return False
 
@@ -843,19 +891,12 @@ def _handle_team_id(
             "pending_api_key":  api_key,
             "suggested_name":   release_name,
         })
-        say(f"✅ *Figma file detected!*\n• File key: `{file_key}`{node_hint}\n\n_Fetching pages..._")
-        if node_id:
-            _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
-            say(
-                f"What would you like to call this release?\n"
-                f"_(Reply with a name or just `ok` to use `{release_name}`)_"
-            )
-        elif not _ask_page_selection(say, user, channel, file_key, api_key):
-            _update_session(user, channel, {"state": WAITING_RELEASE_NAME})
-            say(
-                f"What would you like to call this release?\n"
-                f"_(Reply with a name or just `ok` to use `{release_name}`)_"
-            )
+        say(f"✅ *Figma file detected!*\n• File key: `{file_key}`\n\n_Fetching pages..._")
+        threading.Thread(
+            target=_ask_page_selection_bg,
+            args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
+            daemon=True,
+        ).start()
         return
 
     # ── Path B: "Recents / Shared with me" URL — not supported ────────
@@ -1014,55 +1055,93 @@ def _run_pipeline(
     start = datetime.now()
     log.info(f"PIPELINE START  user={user}  release={release_name}  file={file_key}  node={node_id}")
 
+    # Single status message that gets edited in-place throughout the pipeline
+    status_ts: Optional[str] = None
+
     def post(text: str) -> None:
+        """Post a new message (used for final result / errors)."""
         _reply(client, channel, text, thread_ts)
 
+    def update_status(text: str) -> None:
+        """Edit the running status message in-place. Creates it on first call."""
+        nonlocal status_ts
+        if status_ts:
+            try:
+                client.chat_update(channel=channel, ts=status_ts, text=text)
+                log.info(f"STATUS_UPDATE  ts={status_ts}")
+                return
+            except Exception:
+                pass
+        status_ts = _reply(client, channel, text, thread_ts)
+
     # ── Step 1: Fetch Figma data ──────────────────────────────────
+    update_status(f"⏳ *Fetching design from Figma...*\n_File: `{file_key}`_")
+
     try:
         figma = FigmaAPIClient(api_key)
         if node_id:
-            # Fetch only the specific frame — fast, even on huge files
             file_data = figma.get_file_nodes(file_key, node_id)
         else:
-            # Fetch the entire file
             file_data = figma.get_file(file_key)
     except Exception as exc:
-        post(
-            f"❌ *Unable to access Figma file.*\n\n"
-            f"Please verify your API key or design link.\n\n"
-            f"Error: `{exc}`"
-        )
+        err_str = str(exc)
+        if "429" in err_str or "rate limit" in err_str.lower():
+            update_status(
+                f"⏳ *Figma API rate limit hit.*\n\n"
+                f"Too many requests in a short time. "
+                f"Please wait *30–60 seconds* and try again.\n\n"
+                f"_Tip: Avoid triggering generation multiple times quickly._"
+            )
+        elif "403" in err_str:
+            update_status(
+                f"❌ *Invalid Figma API key.*\n\n"
+                f"Your token may have expired. Generate a new one:\n"
+                f"Figma → Profile → Settings → Personal Access Tokens."
+            )
+        elif "404" in err_str:
+            update_status(
+                f"❌ *Figma file not found.*\n\n"
+                f"Make sure you copied the correct design file URL — not a team or recents page."
+            )
+        else:
+            update_status(
+                f"❌ *Unable to access Figma file.*\n\n"
+                f"Please verify your API key or design link.\n\n"
+                f"Error: `{err_str[:300]}`"
+            )
         _clear_session(user, channel)
         return
 
     file_name = file_data.get("name", release_name)
 
     # ── Step 2: Deep design analysis ─────────────────────────────
+    update_status(f"🔍 *Analysing design:* _{file_name}_\n_Reading screens, states and interactions..._")
+
     analyzer    = FigmaAnalyzer(file_data, release_name)
     design_data = analyzer.analyze()
     features    = design_data.get("features", [])
     state_count = sum(len(f.get("states", [])) for f in features)
     iact_count  = sum(len(f.get("interactions", [])) for f in features)
 
-    post(
+    update_status(
         f"✅ *Design analysed:* _{file_name}_\n"
         f"• Screens: *{len(features)}*\n"
         f"• States detected: *{state_count}* (error, disabled, loading, …)\n"
         f"• Prototype interactions: *{iact_count}*\n\n"
-        f"☕ *Grab a tea and chill!*\n"
-        f"_I'm generating your test cases — this takes 1–3 minutes. I'll drop the Excel file right here when done._"
+        f"🤖 *Generating test cases...*\n"
+        f"☕ _Grab a tea and chill — I'll drop the Excel file here when done._"
     )
 
     # ── Step 3: Generate test cases ───────────────────────────────
     try:
         test_cases = TestCaseGenerator().generate(design_data)
     except Exception as exc:
-        post(f"❌ *Test case generation failed.*\n\nError: `{exc}`")
+        update_status(f"❌ *Test case generation failed.*\n\nError: `{exc}`")
         _clear_session(user, channel)
         return
 
     if not test_cases:
-        post(
+        update_status(
             "⚠️ *No test cases were generated.*\n\n"
             "The Figma file may not have enough structured content (frames, components).\n"
             "Try a file with more detailed screens."
@@ -1071,10 +1150,17 @@ def _run_pipeline(
         return
 
     # ── Step 4: Export to Excel ────────────────────────────────────
+    update_status(
+        f"✅ *Design analysed:* _{file_name}_\n"
+        f"• Screens: *{len(features)}*\n"
+        f"• States detected: *{state_count}* (error, disabled, loading, …)\n"
+        f"• Prototype interactions: *{iact_count}*\n\n"
+        f"📊 *Exporting {len(test_cases)} test cases to Excel...*"
+    )
     try:
         excel_path = ExcelWriter(release_name).write(test_cases)
     except Exception as exc:
-        post(f"❌ *Excel export failed.*\n\nError: `{exc}`")
+        update_status(f"❌ *Excel export failed.*\n\nError: `{exc}`")
         _clear_session(user, channel)
         return
 
