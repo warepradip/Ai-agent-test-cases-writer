@@ -24,9 +24,11 @@ Required Slack app scopes:
 import difflib
 import json
 import os
+import queue as _queue_mod
 import re
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -102,6 +104,18 @@ GENERATING            = "GENERATING"
 sessions: Dict[str, Dict[str, Any]] = {}
 _sessions_lock = threading.RLock()          # FIX #2: thread-safe sessions
 
+# ── Pipeline queue — limits concurrent Figma file fetches to 1 ───────
+# Prevents IP-level rate limits when multiple users trigger generation
+# at the same time. Waiters see their queue position and are notified
+# automatically when their turn arrives.
+_PIPELINE_SEM        = threading.Semaphore(1)  # 1 generation at a time
+_PIPELINE_QUEUE: "list[tuple]" = []            # [(user, file_key, ts), ...]
+_PIPELINE_QUEUE_LOCK = threading.Lock()
+
+# ── Per-user cooldown — prevents a single user from hammering the API ─
+_USER_LAST_RUN: Dict[str, float] = {}
+_USER_COOLDOWN_SECS = 90   # seconds between pipeline starts per user
+
 # ── Patterns ──────────────────────────────────────────────────────────
 FIGMA_URL_RE = re.compile(r"https?://(?:www\.)?figma\.com/(?:file|design|proto)/[A-Za-z0-9_-]+")
 API_KEY_RE   = re.compile(r"^(?:figd_[A-Za-z0-9_-]{20,}|[A-Za-z0-9_\-]{40,})$")
@@ -148,16 +162,20 @@ def _is_generate_trigger(text: str) -> bool:
 ASK_SOURCE = """\
 👋 *QA Test Case Generator*
 
-To generate test cases I need access to your Figma design.
-
-Please provide one of the following:
+Choose how to provide your design — *no Figma token needed for Option 3*:
 
 1️⃣ *Figma Design Link*
-   Example: `https://www.figma.com/design/ABC123/My-App`
+   Paste a Figma URL → `https://www.figma.com/design/ABC123/My-App`
+   _(Requires your Figma API token — I'll ask if I don't have it saved)_
 
 2️⃣ *Figma API Key*
    Figma → Account Settings → Personal Access Tokens
-   _(I'll then let you browse your projects and pick a file)_"""
+   _(I'll let you browse your projects and pick a file)_
+
+3️⃣ *Upload Screenshots* — no token required!
+   Take screenshots of your Figma screens and upload them here directly.
+   I'll visually analyse the design and generate test cases from what I see.
+   _(Works with any design tool — Figma, Sketch, Adobe XD, web screenshots)_"""
 
 HELP_TEXT = """\
 *QA Automation Agent* 🤖
@@ -289,7 +307,32 @@ def handle_message(event, client, say):
     text         = event.get("text", "").strip()
     msg_ts       = event.get("ts")
 
-    if not user or not channel or not text:
+    if not user or not channel:
+        return
+
+    # ── Image upload detection ─────────────────────────────────────
+    files = event.get("files", [])
+    image_files = [
+        f for f in files
+        if f.get("mimetype", "").startswith("image/")
+    ]
+    if image_files:
+        session = _get_session(user, channel)
+        state   = session.get("state", IDLE)
+        is_dm   = _is_dm(channel_type, channel)
+        if not is_dm and not session:
+            return
+        thread_ts = None if is_dm else session.get("thread_ts")
+        log.info(f"IMAGE_UPLOAD  user={user}  files={len(image_files)}  state={state}")
+        if state in (IDLE, WAITING_FIGMA_SOURCE):
+            threading.Thread(
+                target=_handle_image_upload,
+                args=(client, say, user, channel, image_files, text, thread_ts),
+                daemon=True,
+            ).start()
+        return
+
+    if not text:
         return
 
     session = _get_session(user, channel)
@@ -348,6 +391,15 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
                 "thread_ts": thread_ts,
             })
             say(ASK_SOURCE)
+        elif API_KEY_RE.match(text.strip()):
+            # User pasted a Figma PAT while idle — save it and advance flow
+            _update_session(user, channel, {
+                "state":     WAITING_FIGMA_SOURCE,
+                "channel":   channel,
+                "thread_ts": thread_ts,
+            })
+            _process_figma_pat(client, say, user, channel, text.strip(), thread_ts, _get_session(user, channel))
+            return
         else:
             say(HELP_TEXT)
             return
@@ -409,7 +461,11 @@ def _process_figma_pat(
         ).start()
     else:
         name = me.get("name", "there")
-        _update_session(user, channel, {"state": WAITING_TEAM_ID, "api_key": api_key})
+        # Stay in WAITING_FIGMA_SOURCE unless the user explicitly opened browse mode.
+        # This fixes: modal token save → user pastes Figma URL → incorrectly routed to
+        # _handle_team_id because state was WAITING_TEAM_ID.
+        next_state = WAITING_TEAM_ID if session.get("browse_mode") else WAITING_FIGMA_SOURCE
+        _update_session(user, channel, {"state": next_state, "api_key": api_key})
         say(
             f"✅ *Figma token verified!* Hello *{name}*. 👋\n\n"
             f"How would you like to pick a design?\n\n"
@@ -426,6 +482,23 @@ def _process_figma_pat(
 def _handle_figma_source(
     client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
 ) -> None:
+
+    # ── Case 0: Screenshots done — user typed "done" ──────────────
+    session = _get_session(user, channel)
+    if text.strip().lower() in ("done", "generate", "go", "start", "ok done", "that's all", "thats all"):
+        pending_images = session.get("pending_images", [])
+        if pending_images:
+            _update_session(user, channel, {
+                "state":             WAITING_RELEASE_NAME,
+                "pending_img_count": len(pending_images),
+                "suggested_name":    "screenshot_release",
+            })
+            say(
+                f"✅ *Got all {len(pending_images)} screenshot(s)!*\n\n"
+                f"What would you like to call this release?\n"
+                f"_(e.g. `v2.1_login` or just `ok` to use `screenshot_release`)_"
+            )
+            return
 
     # ── Case 1: Figma URL ──────────────────────────────────────────
     # Use full text to capture node-id query params too
@@ -500,6 +573,164 @@ def _handle_figma_source(
     _update_session(user, channel, {"browse_mode": True})
     _send_api_key_button(client, channel, user, thread_ts)
     return
+
+
+# ── Screenshot / image upload pipeline ───────────────────────────────
+
+def _handle_image_upload(
+    client, say, user: str, channel: str, image_files: list,
+    caption: str, thread_ts: Optional[str],
+) -> None:
+    """
+    Downloads images uploaded by the user and runs the image-based
+    test case generation pipeline. No Figma token required.
+    """
+    import tempfile, base64, requests as _req
+
+    caption_clean = re.sub(r"<@[A-Z0-9]+>", "", caption).strip()
+    session       = _get_session(user, channel)
+
+    # Accumulate screenshots — user sends them screen by screen
+    existing_urls = session.get("pending_images", [])
+    new_urls      = [f.get("url_private_download") or f.get("url_private") for f in image_files if f.get("url_private_download") or f.get("url_private")]
+    all_urls      = existing_urls + new_urls
+    screen_num    = len(all_urls)
+
+    # Save accumulated images
+    _update_session(user, channel, {
+        "state":         WAITING_FIGMA_SOURCE,   # stay open for more uploads
+        "pending_images": all_urls,
+    })
+
+    say(
+        f"📸 *Screenshot {screen_num} received!*\n\n"
+        f"Send the next screenshot or type *`done`* when you've uploaded all screens.\n"
+        f"_Total so far: {screen_num} screenshot(s)_"
+    )
+
+
+def _download_slack_image(url: str) -> Optional[str]:
+    """Download a Slack image to a temp file. Returns the temp file path or None."""
+    import tempfile, requests as _req
+    try:
+        resp = _req.get(url, headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}, timeout=30)
+        resp.raise_for_status()
+        suffix = ".png"
+        ct = resp.headers.get("content-type", "")
+        if "jpeg" in ct or "jpg" in ct:
+            suffix = ".jpg"
+        elif "gif" in ct:
+            suffix = ".gif"
+        elif "webp" in ct:
+            suffix = ".webp"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        tmp.write(resp.content)
+        tmp.close()
+        return tmp.name
+    except Exception as exc:
+        log.error(f"Image download failed: {exc}")
+        return None
+
+
+def _run_image_pipeline(
+    client, say, user: str, channel: str,
+    image_files: list, release_name: str, thread_ts: Optional[str],
+) -> None:
+    """Download images and generate test cases from them using Claude vision."""
+    import tempfile
+    from pathlib import Path as _Path
+    from tools.testcase_generator import TestCaseGenerator
+    from tools.excel_writer import ExcelWriter
+    from tools.slack_notifier import SlackNotifier
+
+    def update_status(msg: str) -> None:
+        try:
+            client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=msg)
+        except Exception:
+            pass
+
+    # Download all images
+    tmp_paths = []
+    for f in image_files:
+        url = f.get("url_private_download") or f.get("url_private")
+        if url:
+            path = _download_slack_image(url)
+            if path:
+                tmp_paths.append(path)
+
+    if not tmp_paths:
+        update_status("❌ Could not download the uploaded images. Please try again.")
+        _clear_session(user, channel)
+        return
+
+    log.info(f"IMAGE_PIPELINE START  user={user}  release={release_name}  images={len(tmp_paths)}")
+
+    try:
+        generator = TestCaseGenerator()
+        test_cases = generator.generate_from_images(tmp_paths, release_name)
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE ERROR  user={user}  error={exc}")
+        update_status(f"❌ Test case generation failed.\n\nError: `{str(exc)[:300]}`")
+        _clear_session(user, channel)
+        return
+    finally:
+        # Clean up temp files
+        for p in tmp_paths:
+            try:
+                import os as _os
+                _os.unlink(p)
+            except Exception:
+                pass
+
+    if not test_cases:
+        update_status("⚠️ No test cases were generated. The screenshots may not contain clear UI elements.")
+        _clear_session(user, channel)
+        return
+
+    # Write Excel
+    output_dir = _Path(PROJECT_DIR) / "output"
+    output_dir.mkdir(exist_ok=True)
+    xlsx_path  = output_dir / f"{release_name}_test_cases.xlsx"
+
+    design_data = {
+        "release_name": release_name,
+        "release_dir":  "screenshots",
+        "features": [{"name": release_name, "test_cases": test_cases}],
+    }
+
+    try:
+        writer = ExcelWriter()
+        writer.write(test_cases, str(xlsx_path), release_name)
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE Excel error: {exc}")
+        update_status(f"❌ Could not write Excel file.\n\nError: `{str(exc)[:200]}`")
+        _clear_session(user, channel)
+        return
+
+    log.info(f"IMAGE_PIPELINE END  user={user}  test_cases={len(test_cases)}")
+
+    # Upload Excel to Slack
+    try:
+        with open(str(xlsx_path), "rb") as fh:
+            client.files_upload_v2(
+                channel=channel,
+                file=fh,
+                filename=xlsx_path.name,
+                title=f"{release_name} — QA Test Cases ({len(test_cases)} tests)",
+                initial_comment=(
+                    f"✅ *Done!* Generated *{len(test_cases)} test cases* for `{release_name}` "
+                    f"from {len(image_files)} screenshot(s). 🎉"
+                ),
+            )
+        log.info(f"IMAGE_PIPELINE UPLOAD SUCCESS  file={xlsx_path.name}")
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE upload error: {exc}")
+        update_status(
+            f"✅ *{len(test_cases)} test cases generated!*\n\n"
+            f"File saved at: `{xlsx_path}`\n_(Upload to Slack failed: {exc})_"
+        )
+
+    _clear_session(user, channel)
 
 
 # ── FIX #3: Secure API key entry via Slack modal ─────────────────────
@@ -684,18 +915,19 @@ def _ask_page_selection_bg(
     except Exception as exc:
         log.error(f"PAGE_FETCH ERROR  user={user}  error={exc}")
         err_str = str(exc)
-        if "429" in err_str or "rate limit" in err_str.lower():
+        if "FIGMA_RATE_LIMIT_429" in err_str or "429" in err_str or "rate limit" in err_str.lower():
+            # Extract wait hint from structured error if available
+            wait_hint = ""
+            if "FIGMA_RATE_LIMIT_429|" in err_str:
+                wait_hint = err_str.split("FIGMA_RATE_LIMIT_429|", 1)[1]
             say(
-                f"⚠️ *Figma API limit reached for today.*\n\n"
-                f"Too many requests were made to Figma today, so your API token's daily quota is exhausted.\n\n"
-                f"*You have two options:*\n\n"
-                f"*Option 1 — Try again tomorrow* _(limit resets daily)_\n"
-                f"Your token quota will automatically reset. Just try again tomorrow.\n\n"
-                f"*Option 2 — Generate a new Figma token now* _(takes 60 seconds)_\n"
-                f"1. Open <https://www.figma.com|figma.com> → click your profile picture → *Settings*\n"
-                f"2. Scroll to *Personal Access Tokens* → click *Generate new token*\n"
-                f"3. Give it any name (e.g. `QA Agent 2`) → copy the `figd_...` token\n"
-                f"4. Paste the new token here in chat — I'll save it automatically ✅"
+                f"⏳ *Figma rate limit hit — your IP is temporarily blocked.*\n\n"
+                f"{'`' + wait_hint + '`' + chr(10) + chr(10) if wait_hint else ''}"
+                f"⚠️ *Creating a new token will NOT help* — Figma blocks by IP address, not by token.\n\n"
+                f"*What to do:*\n"
+                f"• Wait for the block to lift (usually 1–2 hours from the last request)\n"
+                f"• Then try again with the same URL\n\n"
+                f"_Or if you need it urgently: connect to a different network or VPN and generate a fresh Figma token on that network._"
             )
         elif "timed out" in err_str.lower() or "timeout" in err_str.lower() or "20s" in err_str:
             say(f"⏳ *Figma is taking too long to respond.*\n\nThe file may be very large. Please wait a moment and try again.")
@@ -825,13 +1057,13 @@ def _handle_page_selection(
 def _handle_release_name(
     client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
 ) -> None:
-    """User replied with their preferred release name after sharing a Figma URL."""
+    """User replied with their preferred release name after sharing a Figma URL or images."""
     session = _get_session(user, channel)
 
     # Accept "ok" / "yes" / empty → use the suggested name
     raw = text.strip()
     if raw.lower() in ("ok", "yes", "y", "sure", "use it", "fine", ""):
-        release_name = session.get("suggested_name", "figma_release")
+        release_name = session.get("suggested_name", "screenshot_release")
     else:
         # Sanitize whatever the user typed
         import re as _re
@@ -840,6 +1072,25 @@ def _handle_release_name(
         if not release_name:
             say("❓ That doesn't look like a valid release name. Please try again (e.g. `v2.1_login`).")
             return
+
+    # ── Image path: pending screenshots instead of Figma file ────────
+    pending_images = session.get("pending_images", [])
+    if pending_images:
+        img_count = session.get("pending_img_count", len(pending_images))
+        say(
+            f"🖼️ *Analysing {img_count} screenshot(s)...*\n"
+            f"• Release: `{release_name}`\n\n"
+            f"_Visually inspecting the design — this takes 1–3 minutes._"
+        )
+        _update_session(user, channel, {"state": GENERATING, "release_name": release_name})
+        # Rebuild image_files list from stored URLs (re-download needed)
+        fake_files = [{"url_private_download": url} for url in pending_images if url]
+        threading.Thread(
+            target=_run_image_pipeline,
+            args=(client, say, user, channel, fake_files, release_name, thread_ts),
+            daemon=True,
+        ).start()
+        return
 
     file_key  = session.get("pending_file_key", "")
     node_id   = session.get("pending_node_id")
@@ -1036,10 +1287,83 @@ def _launch_pipeline(
     node_id: Optional[str] = None,
 ) -> None:
     threading.Thread(
-        target=_run_pipeline,
+        target=_run_pipeline_queued,
         args=(client, channel, user, file_key, release_name, api_key, thread_ts, node_id),
         daemon=True,
     ).start()
+
+
+def _run_pipeline_queued(
+    client,
+    channel: str,
+    user: str,
+    file_key: str,
+    release_name: str,
+    api_key: str,
+    thread_ts: Optional[str],
+    node_id: Optional[str],
+) -> None:
+    """
+    Wraps _run_pipeline with:
+    - Per-user cooldown (90s between runs) to prevent hammering
+    - Global semaphore so only 1 Figma file fetch runs at a time
+    - Queue position message shown to users who have to wait
+    """
+    # ── Per-user cooldown ─────────────────────────────────────────────
+    now = time.time()
+    with _PIPELINE_QUEUE_LOCK:
+        last = _USER_LAST_RUN.get(user, 0)
+        if now - last < _USER_COOLDOWN_SECS:
+            remaining = int(_USER_COOLDOWN_SECS - (now - last))
+            _clear_session(user, channel)
+            client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=(
+                    f"⏳ *Please wait {remaining}s before starting another generation.*\n"
+                    f"_This protects the shared Figma API connection for all users._"
+                ),
+            )
+            return
+
+    # ── Add to visible queue ──────────────────────────────────────────
+    ticket = (user, file_key, time.time())
+    with _PIPELINE_QUEUE_LOCK:
+        _PIPELINE_QUEUE.append(ticket)
+        pos = len(_PIPELINE_QUEUE)
+
+    if pos > 1:
+        client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread_ts,
+            text=(
+                f"⏳ *You're in the queue — position {pos}.*\n"
+                f"_{pos - 1} generation(s) ahead of you. I'll start yours automatically._"
+            ),
+        )
+
+    # ── Wait for semaphore (block until previous generation finishes) ─
+    _PIPELINE_SEM.acquire()
+
+    # Remove from visible queue; record start time for cooldown
+    with _PIPELINE_QUEUE_LOCK:
+        try:
+            _PIPELINE_QUEUE.remove(ticket)
+        except ValueError:
+            pass
+        _USER_LAST_RUN[user] = time.time()
+
+    if pos > 1:
+        client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread_ts,
+            text="▶️ *Your turn! Starting test case generation now...*",
+        )
+
+    try:
+        _run_pipeline(client, channel, user, file_key, release_name, api_key, thread_ts, node_id)
+    finally:
+        _PIPELINE_SEM.release()
 
 
 def _run_pipeline(
@@ -1085,12 +1409,15 @@ def _run_pipeline(
             file_data = figma.get_file(file_key)
     except Exception as exc:
         err_str = str(exc)
-        if "429" in err_str or "rate limit" in err_str.lower():
+        if "FIGMA_RATE_LIMIT_429" in err_str or "429" in err_str or "rate limit" in err_str.lower():
+            wait_hint = ""
+            if "FIGMA_RATE_LIMIT_429|" in err_str:
+                wait_hint = err_str.split("FIGMA_RATE_LIMIT_429|", 1)[1]
             update_status(
-                f"⏳ *Figma API rate limit hit.*\n\n"
-                f"Too many requests in a short time. "
-                f"Please wait *30–60 seconds* and try again.\n\n"
-                f"_Tip: Avoid triggering generation multiple times quickly._"
+                f"⏳ *Figma rate limit hit — your IP is temporarily blocked.*\n\n"
+                f"{'`' + wait_hint + '`' + chr(10) + chr(10) if wait_hint else ''}"
+                f"⚠️ *Creating a new token will NOT help* — Figma blocks by IP address, not by token.\n\n"
+                f"Wait 1–2 hours from your last request, then try again."
             )
         elif "403" in err_str:
             update_status(

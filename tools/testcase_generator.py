@@ -216,6 +216,53 @@ class TestCaseGenerator:
     # Public API
     # ──────────────────────────────────────────────────────────────────
 
+    # Claude vision accepts max 20 images per API call.
+    # We auto-batch silently — no limit exposed to the user.
+    _VISION_BATCH_SIZE = 20
+
+    def generate_from_images(self, image_paths: List[str], release_name: str) -> List[dict]:
+        """
+        Generate test cases from design screenshots using Claude vision.
+        Uses the same SYSTEM_PROMPT and output format as the Figma flow.
+        No Figma token required. No limit on number of screenshots — auto-batched
+        into groups of 20 if needed, results are combined transparently.
+        """
+        total = len(image_paths)
+        console.print(f"\n  [cyan]Analysing {total} screenshot(s) with vision...[/]")
+
+        # Split into batches of _VISION_BATCH_SIZE
+        batches = [
+            image_paths[i: i + self._VISION_BATCH_SIZE]
+            for i in range(0, total, self._VISION_BATCH_SIZE)
+        ]
+
+        all_test_cases: List[dict] = []
+        seen_titles: set = set()
+
+        for batch_idx, batch in enumerate(batches, 1):
+            if len(batches) > 1:
+                console.print(f"  [dim]Batch {batch_idx}/{len(batches)} ({len(batch)} screenshots)...[/]")
+            try:
+                screen_range = f"screens {(batch_idx-1)*self._VISION_BATCH_SIZE + 1}–{(batch_idx-1)*self._VISION_BATCH_SIZE + len(batch)}"
+                if self._mode == "sdk":
+                    raw = self._call_sdk_vision(batch, release_name, screen_range)
+                else:
+                    raw = self._call_cli_vision(batch, release_name, screen_range)
+                batch_cases = self._parse_response(raw, release_name)
+                # Deduplicate across batches by title
+                for tc in batch_cases:
+                    if tc["title"] not in seen_titles:
+                        seen_titles.add(tc["title"])
+                        tc["feature"] = release_name
+                        all_test_cases.append(tc)
+            except Exception as exc:
+                console.print(f"  [red]Batch {batch_idx} error:[/] {exc}")
+                if batch_idx == 1:
+                    raise   # fail fast on first batch; subsequent batches are best-effort
+
+        console.print(f"  [green]✓[/] {len(all_test_cases)} test case(s) from {total} screenshot(s)")
+        return all_test_cases
+
     def generate(self, design_data: Dict[str, Any]) -> List[dict]:
         all_test_cases: List[dict] = []
         features     = design_data.get("features", [])
@@ -293,6 +340,95 @@ class TestCaseGenerator:
             env=env,
             timeout=300,
         )
+
+        if result.returncode != 0:
+            err = (result.stderr.strip() or result.stdout.strip())[:500]
+            raise RuntimeError(f"claude CLI error (exit {result.returncode}): {err}")
+
+        return result.stdout.strip()
+
+    # ── Vision paths (screenshot-based generation) ────────────────────
+
+    def _call_sdk_vision(self, image_paths: List[str], release_name: str, screen_range: str = "") -> str:
+        """Generate test cases from images using Claude vision (SDK mode)."""
+        import anthropic
+        import base64
+
+        content: List[Any] = []
+        for i, path in enumerate(image_paths, 1):
+            ext = Path(path).suffix.lower().lstrip(".")
+            media_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                         "gif": "image/gif", "webp": "image/webp"}
+            media_type = media_map.get(ext, "image/png")
+            with open(path, "rb") as fh:
+                b64 = base64.standard_b64encode(fh.read()).decode("utf-8")
+            content.append({"type": "text", "text": f"Screenshot {i}:"})
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": b64},
+            })
+
+        range_note = f" ({screen_range})" if screen_range else ""
+        content.append({
+            "type": "text",
+            "text": (
+                f"Release: {release_name}\n"
+                f"You are looking at {len(image_paths)} screenshot(s){range_note} of a UI design, "
+                f"presented in order (Screenshot 1 = first screen the user sees, etc.).\n\n"
+                f"Carefully analyse every screenshot in sequence and identify ALL visible UI elements:\n"
+                f"- Every section, header, footer\n"
+                f"- Every button, CTA, link with its exact label\n"
+                f"- All visible text: headings, subheadings, body copy, stat counters\n"
+                f"- All input fields, forms, dropdowns\n"
+                f"- All cards (count them exactly)\n"
+                f"- All images, icons, illustrations\n"
+                f"- All navigation links\n"
+                f"- User flows across screens (what happens after tapping a button on screen 1, etc.)\n\n"
+                f"Then generate comprehensive QA test cases following all the rules in your system prompt.\n"
+                f"Generate 20–50 test cases as a JSON array only."
+            ),
+        })
+
+        full_text = ""
+        with self._sdk_client.messages.stream(          # type: ignore[union-attr]
+            model=MODEL,
+            max_tokens=8000,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": content}],
+        ) as stream:
+            for chunk in stream.text_stream:
+                full_text += chunk
+        return full_text.strip()
+
+    def _call_cli_vision(self, image_paths: List[str], release_name: str, screen_range: str = "") -> str:
+        """Generate test cases from images using Claude vision (CLI mode)."""
+        range_note = f" ({screen_range})" if screen_range else ""
+        prompt = (
+            f"{SYSTEM_PROMPT}\n\n---\n\n"
+            f"Release: {release_name}\n"
+            f"You are looking at {len(image_paths)} screenshot(s){range_note} of a UI design, "
+            f"presented in order (Screenshot 1 = first screen the user sees, etc.).\n\n"
+            f"Carefully analyse every screenshot in sequence and identify ALL visible UI elements:\n"
+            f"- Every section, header, footer\n"
+            f"- Every button, CTA, link with its exact label\n"
+            f"- All visible text: headings, subheadings, body copy, stat counters\n"
+            f"- All input fields, forms, dropdowns\n"
+            f"- All cards (count them exactly)\n"
+            f"- All images, icons, illustrations\n"
+            f"- All navigation links\n"
+            f"- User flows across screens (what happens after tapping a button on screen 1, etc.)\n\n"
+            f"Generate 20–50 QA test cases as a JSON array only."
+        )
+
+        cmd = ["claude", "-p", prompt]
+        for path in image_paths:
+            cmd.extend(["--image", path])
+
+        env = os.environ.copy()
+        env.pop("CLAUDECODE", None)
+        env.pop("CLAUDE_CODE", None)
+
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
 
         if result.returncode != 0:
             err = (result.stderr.strip() or result.stdout.strip())[:500]

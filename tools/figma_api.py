@@ -7,8 +7,11 @@ Supports:
 """
 
 import json
+import logging
 import os
+import random
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from pathlib import Path
@@ -17,18 +20,42 @@ from urllib.parse import parse_qs, urlparse, unquote
 
 import requests
 
+log = logging.getLogger(__name__)
+
 FIGMA_BASE  = "https://api.figma.com/v1"
 FILE_KEY_RE = re.compile(r"figma\.com/(?:file|design|proto)/([A-Za-z0-9_-]+)")
 
-# Persistent cache file — survives bot restarts
-_CACHE_FILE = Path(__file__).parent.parent / ".figma_pages_cache.json"
-# In-memory cache: {file_key: {"pages": [...], "ts": time.time()}}
+# ── Pages cache (persistent) ──────────────────────────────────────────
+# Survives bot restarts. {file_key: {"pages": [...], "ts": float}}
+_CACHE_FILE      = Path(__file__).parent.parent / ".figma_pages_cache.json"
 _PAGES_CACHE: Dict[str, Dict] = {}
-_PAGES_CACHE_TTL = 3600  # 1 hour — pages rarely change
+_PAGES_CACHE_TTL = 3600  # 1 hour
+
+# ── File content cache (in-memory only) ───────────────────────────────
+# Caches full get_file() and get_file_nodes() responses for 30 min.
+# Not persisted to disk — responses can be megabytes.
+_FILE_CACHE: Dict[str, Dict]  = {}
+_FILE_CACHE_TTL  = 1800        # 30 min
+_FILE_CACHE_MAX  = 20          # evict oldest if over this limit
+_FILE_CACHE_LOCK = threading.Lock()
+
+# ── In-flight coalescing ───────────────────────────────────────────────
+# If two threads request the same cache_key simultaneously, the second
+# waits for the first to finish and reads from cache instead of fetching.
+_INFLIGHT: Dict[str, threading.Event] = {}
+_INFLIGHT_LOCK = threading.Lock()
+
+# ── Self-throttle: proactive rate-limit budget ────────────────────────
+# Tracks outgoing request timestamps; sleeps before sending if too many
+# requests were made recently — fires before Figma can return a 429.
+_REQUEST_TIMESTAMPS: List[float] = []
+_REQUEST_LOCK        = threading.Lock()
+_REQUEST_WINDOW_SECS = 60    # 1-minute sliding window
+_REQUEST_WINDOW_MAX  = 25    # conservative cap (true Figma limit ~100/min)
 
 
 def _load_cache() -> None:
-    """Load persistent cache from disk into memory on startup."""
+    """Load persistent pages cache from disk into memory on startup."""
     global _PAGES_CACHE
     try:
         if _CACHE_FILE.exists():
@@ -38,11 +65,70 @@ def _load_cache() -> None:
 
 
 def _save_cache() -> None:
-    """Persist the in-memory cache to disk."""
+    """Persist the in-memory pages cache to disk."""
     try:
         _CACHE_FILE.write_text(json.dumps(_PAGES_CACHE))
     except Exception:
         pass
+
+
+def _file_cache_get(key: str) -> Optional[Dict]:
+    """Return cached file data if still fresh, else None."""
+    with _FILE_CACHE_LOCK:
+        entry = _FILE_CACHE.get(key)
+        if entry and (time.time() - entry["ts"]) < _FILE_CACHE_TTL:
+            return entry["data"]
+        if entry:          # expired
+            del _FILE_CACHE[key]
+        return None
+
+
+def _file_cache_set(key: str, data: Dict) -> None:
+    """Store data in the file content cache, evicting the oldest entry if full."""
+    with _FILE_CACHE_LOCK:
+        if len(_FILE_CACHE) >= _FILE_CACHE_MAX:
+            oldest = min(_FILE_CACHE, key=lambda k: _FILE_CACHE[k]["ts"])
+            del _FILE_CACHE[oldest]
+        _FILE_CACHE[key] = {"data": data, "ts": time.time()}
+
+
+def _coalesced_fetch(cache_key: str, fetch_fn) -> Dict:
+    """
+    Fetch with deduplication: if another thread is already fetching the same
+    cache_key, wait for it to finish and return the cached result.
+    Prevents duplicate simultaneous Figma API calls for the same resource.
+    """
+    # Fast path — already cached
+    data = _file_cache_get(cache_key)
+    if data is not None:
+        return data
+
+    with _INFLIGHT_LOCK:
+        if cache_key in _INFLIGHT:
+            event = _INFLIGHT[cache_key]   # waiter path
+            is_fetcher = False
+        else:
+            event = threading.Event()
+            _INFLIGHT[cache_key] = event
+            is_fetcher = True
+
+    if not is_fetcher:
+        # Wait for the fetcher thread to finish (up to 90s)
+        event.wait(timeout=90)
+        result = _file_cache_get(cache_key)
+        if result is not None:
+            return result
+        raise TimeoutError("Figma fetch by another request timed out. Please try again.")
+
+    # Fetcher path — do the real call
+    try:
+        result = fetch_fn()
+        _file_cache_set(cache_key, result)
+        return result
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(cache_key, None)
+        event.set()   # wake up any waiters
 
 
 # Load cache on module import
@@ -73,8 +159,9 @@ class FigmaAPIClient:
         return resp.get("files", [])
 
     def get_file(self, file_key: str) -> Dict[str, Any]:
-        """Fetch full Figma file document."""
-        return self._get(f"/files/{file_key}")
+        """Fetch full Figma file document. Cached in memory for 30 min."""
+        cache_key = f"file:{file_key}"
+        return _coalesced_fetch(cache_key, lambda: self._get(f"/files/{file_key}"))
 
     def get_file_pages(self, file_key: str) -> List[Dict[str, str]]:
         """
@@ -205,41 +292,45 @@ class FigmaAPIClient:
         Much faster than get_file() for large design files.
 
         Returns a dict shaped like a mini file_data so FigmaAnalyzer can
-        process it the same way as a full file fetch.
+        process it the same way as a full file fetch. Cached for 30 min.
         """
-        resp = self._get(f"/files/{file_key}/nodes", params={"ids": node_id})
-        nodes = resp.get("nodes", {})
+        cache_key = f"nodes:{file_key}:{node_id}"
 
-        # Build a synthetic file_data document with only the requested nodes.
-        # If the fetched node is a CANVAS/PAGE (when user selects a page by ID),
-        # unwrap it so that its children (the actual FRAME nodes) become the
-        # direct children of the synthetic PAGE — this is what FigmaAnalyzer expects.
-        frame_children = []
-        for nid, node_wrapper in nodes.items():
-            doc = node_wrapper.get("document", {})
-            if not doc:
-                continue
-            doc_type = doc.get("type", "")
-            if doc_type in ("CANVAS", "PAGE"):
-                # Unwrap: include the page's children (frames) directly
-                frame_children.extend(doc.get("children", []))
-            else:
-                frame_children.append(doc)
+        def _fetch_and_build() -> Dict[str, Any]:
+            resp  = self._get(f"/files/{file_key}/nodes", params={"ids": node_id})
+            nodes = resp.get("nodes", {})
 
-        return {
-            "name": resp.get("name", file_key),
-            "document": {
-                "id":   "0:0",
-                "name": "Document",
-                "type": "DOCUMENT",
-                "children": [{
-                    "id":       "0:1",
-                    "name":     "Page 1",
-                    "type":     "PAGE",
-                    "children": frame_children,
-                }],
-            },
-        }
+            # Build a synthetic file_data document with only the requested nodes.
+            # If the fetched node is a CANVAS/PAGE (when user selects a page by ID),
+            # unwrap it so that its children (the actual FRAME nodes) become the
+            # direct children of the synthetic PAGE — this is what FigmaAnalyzer expects.
+            frame_children: List[Dict] = []
+            for nid, node_wrapper in nodes.items():
+                doc = node_wrapper.get("document", {})
+                if not doc:
+                    continue
+                doc_type = doc.get("type", "")
+                if doc_type in ("CANVAS", "PAGE"):
+                    frame_children.extend(doc.get("children", []))
+                else:
+                    frame_children.append(doc)
+
+            return {
+                "name": resp.get("name", file_key),
+                "document": {
+                    "id":   "0:0",
+                    "name": "Document",
+                    "type": "DOCUMENT",
+                    "children": [{
+                        "id":       "0:1",
+                        "name":     "Page 1",
+                        "type":     "PAGE",
+                        "children": frame_children,
+                    }],
+                },
+            }
+
+        return _coalesced_fetch(cache_key, _fetch_and_build)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -247,20 +338,42 @@ class FigmaAPIClient:
 
     def _get(self, path: str, params: Optional[Dict] = None, _retries: int = 3, timeout: int = 60) -> Dict:
         url = f"{FIGMA_BASE}{path}"
+
+        # ── Self-throttle: sleep proactively if sending too many requests ──
+        with _REQUEST_LOCK:
+            now = time.time()
+            _REQUEST_TIMESTAMPS[:] = [t for t in _REQUEST_TIMESTAMPS if now - t < _REQUEST_WINDOW_SECS]
+            if len(_REQUEST_TIMESTAMPS) >= _REQUEST_WINDOW_MAX:
+                sleep_secs = _REQUEST_WINDOW_SECS - (now - _REQUEST_TIMESTAMPS[0]) + 1.0
+                log.warning(f"Self-throttle: {len(_REQUEST_TIMESTAMPS)} Figma requests in last {_REQUEST_WINDOW_SECS}s — sleeping {sleep_secs:.1f}s")
+                time.sleep(sleep_secs)
+            _REQUEST_TIMESTAMPS.append(time.time())
+
         for attempt in range(1, _retries + 1):
             resp = requests.get(url, headers=self.headers, params=params, timeout=timeout)
 
             if resp.status_code == 429:
-                # Figma rate limit — honour Retry-After header if present, else backoff
-                retry_after = int(resp.headers.get("Retry-After", 10 * attempt))
+                retry_after_raw = resp.headers.get("Retry-After")
+                # Exponential backoff with ±20% jitter to desync concurrent retries
+                base_wait  = int(retry_after_raw) if retry_after_raw else (2 ** attempt * 5)
+                retry_wait = int(base_wait * random.uniform(0.8, 1.2))
                 if attempt < _retries:
-                    time.sleep(retry_after)
+                    log.warning(f"Figma 429 — sleeping {retry_wait}s (attempt {attempt}/{_retries})")
+                    time.sleep(retry_wait)
                     continue
-                raise ValueError(
-                    f"Figma API rate limit reached (429). "
-                    f"Too many requests were made in a short time. "
-                    f"Please wait 30–60 seconds and try again."
-                )
+                # All retries exhausted — build human-readable wait hint
+                if retry_after_raw:
+                    wait_mins = int(retry_after_raw) // 60
+                    if wait_mins >= 60:
+                        wait_hint = f"~{wait_mins // 60}h {wait_mins % 60}m"
+                    elif wait_mins > 0:
+                        wait_hint = f"~{wait_mins} minute(s)"
+                    else:
+                        wait_hint = f"~{retry_after_raw} seconds"
+                    wait_msg = f"Figma says wait {wait_hint} (Retry-After: {retry_after_raw}s)."
+                else:
+                    wait_msg = "Figma did not specify a wait time — try again in 1–2 hours."
+                raise ValueError(f"FIGMA_RATE_LIMIT_429|{wait_msg}")
 
             if resp.status_code == 403:
                 raise ValueError("Invalid Figma API key or insufficient permissions.")
