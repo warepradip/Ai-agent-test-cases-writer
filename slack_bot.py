@@ -298,7 +298,12 @@ def handle_message(event, client, say):
       - DMs (im/mpim) : always processed
       - Channels      : only when user has an active session OR message is an @mention
     """
-    if event.get("bot_id") or event.get("subtype"):
+    # Allow file_share subtype through so image uploads are processed.
+    # Block all other subtypes (message_changed, message_deleted, etc.) and bot messages.
+    if event.get("bot_id"):
+        return
+    subtype = event.get("subtype")
+    if subtype and subtype != "file_share":
         return
 
     user         = event.get("user")
@@ -483,9 +488,12 @@ def _handle_figma_source(
     client, say, user: str, channel: str, text: str, thread_ts: Optional[str]
 ) -> None:
 
-    # ── Case 0: Screenshots done — user typed "done" ──────────────
     session = _get_session(user, channel)
-    if text.strip().lower() in ("done", "generate", "go", "start", "ok done", "that's all", "thats all"):
+    stripped = text.strip()
+    t_lower  = stripped.lower()
+
+    # ── Case 0: Screenshots done — user typed "done" ──────────────
+    if t_lower in ("done", "generate", "go", "start", "ok done", "that's all", "thats all"):
         pending_images = session.get("pending_images", [])
         if pending_images:
             _update_session(user, channel, {
@@ -498,6 +506,10 @@ def _handle_figma_source(
                 f"What would you like to call this release?\n"
                 f"_(e.g. `v2.1_login` or just `ok` to use `screenshot_release`)_"
             )
+            return
+        # "done" with no images — remind user to upload first
+        if session.get("screenshot_mode"):
+            say("📸 No screenshots received yet. Please upload your design screenshots first.")
             return
 
     # ── Case 1: Figma URL ──────────────────────────────────────────
@@ -553,22 +565,38 @@ def _handle_figma_source(
             _send_api_key_button(client, channel, user, thread_ts)
         return
 
-    # ── Case 2: PAT typed directly in chat ────────────────────────────
+    # ── Case 2: Screenshot intent — no Figma token needed ────────────
+    # Triggered when user types "upload screenshots", "3", picks option 3,
+    # or Slack echoes the button label ":three: *Upload Screenshots*".
+    if (
+        "screenshot" in t_lower
+        or "upload" in t_lower
+        or stripped in ("3", "option 3", "3️⃣")
+        or ":three:" in t_lower
+    ):
+        _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE, "screenshot_mode": True})
+        say(
+            "📸 *Please upload your Figma design screenshots.*\n\n"
+            "• Upload one or more screenshots of your screens\n"
+            "• I'll analyse them visually and generate test cases\n"
+            "• When done, type *`done`* to start generation\n\n"
+            "_No Figma token required — works with any design tool._"
+        )
+        return
+
+    # ── Case 3: PAT typed directly in chat ────────────────────────────
     # Detect figd_... or long alphanumeric token pasted in message text
-    session = _get_session(user, channel)
-    stripped = text.strip()
     if API_KEY_RE.match(stripped) and session.get("pending_file_key"):
         _process_figma_pat(client, say, user, channel, stripped, thread_ts, session)
         return
 
-    # ── Case 3: Figma API key via secure button (FIX #3) ──────────────
-    # Keys must no longer be sent as plain text in Slack messages.
+    # ── Case 4: Figma API key via secure button ────────────────────────
     # If the user has a Figma URL already pending, show them the button.
     if session.get("pending_file_key"):
         _send_api_key_button(client, channel, user, thread_ts)
         return
 
-    # ── Case 3: User wants to browse their Figma projects ─────────────
+    # ── Case 5: User wants to browse their Figma projects ─────────────
     # They need a Team ID flow — start with the secure key modal.
     _update_session(user, channel, {"browse_mode": True})
     _send_api_key_button(client, channel, user, thread_ts)

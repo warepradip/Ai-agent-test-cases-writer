@@ -239,15 +239,27 @@ class TestCaseGenerator:
         all_test_cases: List[dict] = []
         seen_titles: set = set()
 
+        # Vision always requires the Anthropic SDK (base64 image encoding).
+        # The Claude CLI does not support image input.
+        # We create a dedicated vision client here even if the main mode is CLI.
+        vision_client = self._sdk_client
+        if vision_client is None:
+            api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    "Screenshot analysis requires ANTHROPIC_API_KEY.\n"
+                    "Please add it to your .env file — only used for vision, "
+                    "all other generation continues to use the Claude CLI."
+                )
+            import anthropic
+            vision_client = anthropic.Anthropic(api_key=api_key)
+
         for batch_idx, batch in enumerate(batches, 1):
             if len(batches) > 1:
                 console.print(f"  [dim]Batch {batch_idx}/{len(batches)} ({len(batch)} screenshots)...[/]")
             try:
                 screen_range = f"screens {(batch_idx-1)*self._VISION_BATCH_SIZE + 1}–{(batch_idx-1)*self._VISION_BATCH_SIZE + len(batch)}"
-                if self._mode == "sdk":
-                    raw = self._call_sdk_vision(batch, release_name, screen_range)
-                else:
-                    raw = self._call_cli_vision(batch, release_name, screen_range)
+                raw = self._call_sdk_vision(batch, release_name, screen_range, vision_client)
                 batch_cases = self._parse_response(raw, release_name)
                 # Deduplicate across batches by title
                 for tc in batch_cases:
@@ -349,10 +361,13 @@ class TestCaseGenerator:
 
     # ── Vision paths (screenshot-based generation) ────────────────────
 
-    def _call_sdk_vision(self, image_paths: List[str], release_name: str, screen_range: str = "") -> str:
-        """Generate test cases from images using Claude vision (SDK mode)."""
-        import anthropic
+    def _call_sdk_vision(self, image_paths: List[str], release_name: str, screen_range: str = "", vision_client: Any = None) -> str:
+        """Generate test cases from images using Claude vision (SDK).
+        Accepts an explicit vision_client so CLI-mode bots can use the
+        Anthropic SDK only for vision without switching the whole generator."""
         import base64
+
+        client = vision_client or self._sdk_client
 
         content: List[Any] = []
         for i, path in enumerate(image_paths, 1):
@@ -390,7 +405,7 @@ class TestCaseGenerator:
         })
 
         full_text = ""
-        with self._sdk_client.messages.stream(          # type: ignore[union-attr]
+        with client.messages.stream(
             model=MODEL,
             max_tokens=8000,
             system=SYSTEM_PROMPT,
