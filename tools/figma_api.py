@@ -32,10 +32,10 @@ _PAGES_CACHE: Dict[str, Dict] = {}
 _PAGES_CACHE_TTL = 3600  # 1 hour
 
 # ── File content cache (in-memory only) ───────────────────────────────
-# Caches full get_file() and get_file_nodes() responses for 30 min.
+# Caches full get_file() and get_file_nodes() responses for 2 hours.
 # Not persisted to disk — responses can be megabytes.
 _FILE_CACHE: Dict[str, Dict]  = {}
-_FILE_CACHE_TTL  = 1800        # 30 min
+_FILE_CACHE_TTL  = 7200        # 2 hours (designs rarely change mid-session)
 _FILE_CACHE_MAX  = 20          # evict oldest if over this limit
 _FILE_CACHE_LOCK = threading.Lock()
 
@@ -45,13 +45,16 @@ _FILE_CACHE_LOCK = threading.Lock()
 _INFLIGHT: Dict[str, threading.Event] = {}
 _INFLIGHT_LOCK = threading.Lock()
 
-# ── Self-throttle: proactive rate-limit budget ────────────────────────
-# Tracks outgoing request timestamps; sleeps before sending if too many
-# requests were made recently — fires before Figma can return a 429.
-_REQUEST_TIMESTAMPS: List[float] = []
+# ── Self-throttle: proactive rate-limit budget (per API key) ─────────
+# Tracks outgoing request timestamps per API key; sleeps before sending
+# if too many requests were made recently — fires before Figma returns 429.
+# Keyed by first 8 chars of the API key to avoid logging secrets.
+_REQUEST_TIMESTAMPS: Dict[str, List[float]] = {}
 _REQUEST_LOCK        = threading.Lock()
 _REQUEST_WINDOW_SECS = 60    # 1-minute sliding window
-_REQUEST_WINDOW_MAX  = 25    # conservative cap (true Figma limit ~100/min)
+# Tier 1 endpoints (/files/{key}) allow 10/min on Starter — use 8 to stay safe.
+# Even on Pro (15/min) or Org (20/min), 8 is always safe and avoids 429s.
+_REQUEST_WINDOW_MAX  = 8
 
 
 def _load_cache() -> None:
@@ -177,16 +180,16 @@ class FigmaAPIClient:
             return cached["pages"]
 
         def _fetch():
-            return self._get(f"/files/{file_key}", params={"depth": 1}, _retries=1)
+            return self._get(f"/files/{file_key}", params={"depth": 1}, _retries=3)
 
         with ThreadPoolExecutor(max_workers=1) as ex:
             future = ex.submit(_fetch)
             try:
-                resp = future.result(timeout=20)
+                resp = future.result(timeout=120)  # allow time for up to 3 retries with backoff
             except FuturesTimeout:
                 future.cancel()
                 raise TimeoutError(
-                    "Figma took too long to respond (>20s). "
+                    "Figma took too long to respond (>120s). "
                     "The file may be very large. Please try again in a moment."
                 )
 
@@ -338,41 +341,55 @@ class FigmaAPIClient:
 
     def _get(self, path: str, params: Optional[Dict] = None, _retries: int = 3, timeout: int = 60) -> Dict:
         url = f"{FIGMA_BASE}{path}"
+        # Use first 8 chars of key as a safe bucket identifier (never logs full key)
+        key_bucket = self.api_key[:8] if self.api_key else "anon"
 
-        # ── Self-throttle: sleep proactively if sending too many requests ──
+        # ── Self-throttle: sleep proactively if this key is sending too fast ──
         with _REQUEST_LOCK:
             now = time.time()
-            _REQUEST_TIMESTAMPS[:] = [t for t in _REQUEST_TIMESTAMPS if now - t < _REQUEST_WINDOW_SECS]
-            if len(_REQUEST_TIMESTAMPS) >= _REQUEST_WINDOW_MAX:
-                sleep_secs = _REQUEST_WINDOW_SECS - (now - _REQUEST_TIMESTAMPS[0]) + 1.0
-                log.warning(f"Self-throttle: {len(_REQUEST_TIMESTAMPS)} Figma requests in last {_REQUEST_WINDOW_SECS}s — sleeping {sleep_secs:.1f}s")
+            bucket = _REQUEST_TIMESTAMPS.setdefault(key_bucket, [])
+            bucket[:] = [t for t in bucket if now - t < _REQUEST_WINDOW_SECS]
+            if len(bucket) >= _REQUEST_WINDOW_MAX:
+                sleep_secs = _REQUEST_WINDOW_SECS - (now - bucket[0]) + 1.0
+                log.warning(
+                    f"Self-throttle [{key_bucket}]: {len(bucket)} requests in last "
+                    f"{_REQUEST_WINDOW_SECS}s — sleeping {sleep_secs:.1f}s"
+                )
                 time.sleep(sleep_secs)
-            _REQUEST_TIMESTAMPS.append(time.time())
+            bucket.append(time.time())
 
         for attempt in range(1, _retries + 1):
             resp = requests.get(url, headers=self.headers, params=params, timeout=timeout)
 
             if resp.status_code == 429:
                 retry_after_raw = resp.headers.get("Retry-After")
-                # Exponential backoff with ±20% jitter to desync concurrent retries
-                base_wait  = int(retry_after_raw) if retry_after_raw else (2 ** attempt * 5)
+                retry_after_secs = int(retry_after_raw) if retry_after_raw else None
+
+                # Build human-readable wait hint
+                def _wait_hint(secs: Optional[int]) -> str:
+                    if secs is None:
+                        return "try again in 1–2 hours"
+                    mins = secs // 60
+                    if mins >= 60:
+                        return f"~{mins // 60}h {mins % 60}m"
+                    return f"~{mins} minute(s)" if mins > 0 else f"~{secs} seconds"
+
+                # If Figma says wait more than 5 minutes, don't retry — raise immediately.
+                # Sleeping 55 hours mid-request is never useful.
+                if retry_after_secs and retry_after_secs > 300:
+                    wait_msg = f"Figma says wait {_wait_hint(retry_after_secs)} (Retry-After: {retry_after_secs}s)."
+                    log.warning(f"Figma 429 [{key_bucket}] — long rate limit ({retry_after_secs}s), not retrying")
+                    raise ValueError(f"FIGMA_RATE_LIMIT_429|{wait_msg}")
+
+                # Short rate limit (≤5 min) — exponential backoff with ±20% jitter
+                base_wait  = retry_after_secs if retry_after_secs else (2 ** attempt * 5)
                 retry_wait = int(base_wait * random.uniform(0.8, 1.2))
                 if attempt < _retries:
-                    log.warning(f"Figma 429 — sleeping {retry_wait}s (attempt {attempt}/{_retries})")
+                    log.warning(f"Figma 429 [{key_bucket}] — sleeping {retry_wait}s (attempt {attempt}/{_retries})")
                     time.sleep(retry_wait)
                     continue
-                # All retries exhausted — build human-readable wait hint
-                if retry_after_raw:
-                    wait_mins = int(retry_after_raw) // 60
-                    if wait_mins >= 60:
-                        wait_hint = f"~{wait_mins // 60}h {wait_mins % 60}m"
-                    elif wait_mins > 0:
-                        wait_hint = f"~{wait_mins} minute(s)"
-                    else:
-                        wait_hint = f"~{retry_after_raw} seconds"
-                    wait_msg = f"Figma says wait {wait_hint} (Retry-After: {retry_after_raw}s)."
-                else:
-                    wait_msg = "Figma did not specify a wait time — try again in 1–2 hours."
+                # All retries exhausted
+                wait_msg = f"Figma says wait {_wait_hint(retry_after_secs)}."
                 raise ValueError(f"FIGMA_RATE_LIMIT_429|{wait_msg}")
 
             if resp.status_code == 403:
