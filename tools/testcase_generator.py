@@ -9,15 +9,18 @@ Two modes (auto-detected):
 """
 
 import json
+import logging
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from rich.console import Console
 
 console = Console()
+log = logging.getLogger("qa-agent")
 
 MODEL        = "claude-opus-4-6"
 VALID_TYPES  = {
@@ -239,27 +242,48 @@ class TestCaseGenerator:
         all_test_cases: List[dict] = []
         seen_titles: set = set()
 
-        # Vision always requires the Anthropic SDK (base64 image encoding).
-        # The Claude CLI does not support image input.
-        # We create a dedicated vision client here even if the main mode is CLI.
+        # Vision requires an API key — Claude CLI does not support image input.
+        # Priority: ANTHROPIC_API_KEY → OPENAI_API_KEY → GEMINI_API_KEY
         vision_client = self._sdk_client
+        vision_provider = "anthropic"
         if vision_client is None:
-            api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-            if not api_key:
+            anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+            openai_key    = os.getenv("OPENAI_API_KEY", "").strip()
+            gemini_key    = os.getenv("GEMINI_API_KEY", "").strip()
+            if anthropic_key:
+                import anthropic
+                vision_client   = anthropic.Anthropic(api_key=anthropic_key)
+                vision_provider = "anthropic"
+            elif openai_key:
+                import openai as _openai
+                vision_client   = _openai.OpenAI(api_key=openai_key)
+                vision_provider = "openai"
+                console.print("  [dim]Vision provider: OpenAI GPT-4o[/]")
+            elif gemini_key:
+                vision_client   = gemini_key   # pass the key string directly
+                vision_provider = "gemini"
+                console.print("  [dim]Vision provider: Google Gemini[/]")
+            else:
                 raise RuntimeError(
-                    "Screenshot analysis requires ANTHROPIC_API_KEY.\n"
-                    "Please add it to your .env file — only used for vision, "
-                    "all other generation continues to use the Claude CLI."
+                    "Screenshot analysis requires an API key for vision.\n"
+                    "Add one of these to your .env file:\n"
+                    "  ANTHROPIC_API_KEY=sk-ant-...   (Claude vision)\n"
+                    "  OPENAI_API_KEY=sk-...           (GPT-4o vision)\n"
+                    "  GEMINI_API_KEY=AIza...          (Gemini 2.0 Flash — free tier available)\n"
+                    "All other generation continues to use the Claude CLI — no charges there."
                 )
-            import anthropic
-            vision_client = anthropic.Anthropic(api_key=api_key)
 
         for batch_idx, batch in enumerate(batches, 1):
             if len(batches) > 1:
                 console.print(f"  [dim]Batch {batch_idx}/{len(batches)} ({len(batch)} screenshots)...[/]")
             try:
                 screen_range = f"screens {(batch_idx-1)*self._VISION_BATCH_SIZE + 1}–{(batch_idx-1)*self._VISION_BATCH_SIZE + len(batch)}"
-                raw = self._call_sdk_vision(batch, release_name, screen_range, vision_client)
+                if vision_provider == "openai":
+                    raw = self._call_openai_vision(batch, release_name, screen_range, vision_client)
+                elif vision_provider == "gemini":
+                    raw = self._call_gemini_vision(batch, release_name, screen_range, vision_client)
+                else:
+                    raw = self._call_sdk_vision(batch, release_name, screen_range, vision_client)
                 batch_cases = self._parse_response(raw, release_name)
                 # Deduplicate across batches by title
                 for tc in batch_cases:
@@ -275,13 +299,19 @@ class TestCaseGenerator:
         console.print(f"  [green]✓[/] {len(all_test_cases)} test case(s) from {total} screenshot(s)")
         return all_test_cases
 
-    def generate(self, design_data: Dict[str, Any]) -> List[dict]:
+    def generate(self, design_data: Dict[str, Any], status_callback=None) -> List[dict]:
+        """
+        Generate test cases for all features.
+        status_callback(msg: str) — optional; called after each feature so the
+        Slack pipeline can post progress updates without polling.
+        """
         all_test_cases: List[dict] = []
         features     = design_data.get("features", [])
         release_name = design_data.get("release_name", "unknown")
 
         for idx, feature in enumerate(features, 1):
             feature_name = feature.get("name", f"Feature_{idx}")
+            log.info(f"GENERATE_FEATURE  ({idx}/{len(features)})  name={feature_name!r}")
             console.print(
                 f"\n  [cyan]Generating:[/] [bold]{feature_name}[/] ({idx}/{len(features)})"
             )
@@ -289,9 +319,15 @@ class TestCaseGenerator:
             for tc in test_cases:
                 tc["feature"] = feature_name
             all_test_cases.extend(test_cases)
+            log.info(f"GENERATE_DONE  feature={feature_name!r}  count={len(test_cases)}")
             console.print(
                 f"  [green]✓[/] {len(test_cases)} test case(s) for [bold]{feature_name}[/]"
             )
+            if status_callback:
+                try:
+                    status_callback(idx, len(features), feature_name, len(test_cases))
+                except Exception:
+                    pass
 
         return all_test_cases
 
@@ -332,32 +368,69 @@ class TestCaseGenerator:
         """
         Run `claude -p <prompt>` using the logged-in Claude Pro account.
 
-        Key points:
-          - CLAUDECODE / CLAUDE_CODE env vars are stripped so the CLI
-            allows nested invocations from inside Claude Code sessions.
-          - --dangerously-skip-permissions is NOT used (was the critical
-            security issue — it bypasses safety checks and is unsupported).
+        Uses Popen + streaming instead of subprocess.run so that:
+          - Progress is visible in the log (not silently blocked)
+          - Errors surface immediately rather than after the full timeout
+          - A per-feature 300s timeout is still enforced via a watchdog thread
         """
         full_prompt = f"{SYSTEM_PROMPT}\n\n---\n\n{prompt}"
 
         env = os.environ.copy()
-        # Strip the guard that blocks nested Claude Code sessions
         env.pop("CLAUDECODE", None)
         env.pop("CLAUDE_CODE", None)
 
-        result = subprocess.run(
-            ["claude", "-p", full_prompt],   # no --dangerously-skip-permissions
-            capture_output=True,
+        log.info("CLI_CALL  starting claude subprocess")
+        proc = subprocess.Popen(
+            ["claude", "-p", full_prompt],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            timeout=300,
         )
 
-        if result.returncode != 0:
-            err = (result.stderr.strip() or result.stdout.strip())[:500]
-            raise RuntimeError(f"claude CLI error (exit {result.returncode}): {err}")
+        # Watchdog: kill process if it exceeds 300 s
+        _timed_out = threading.Event()
 
-        return result.stdout.strip()
+        def _watchdog() -> None:
+            try:
+                proc.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                _timed_out.set()
+                proc.kill()
+
+        wd = threading.Thread(target=_watchdog, daemon=True)
+        wd.start()
+
+        # Read stdout (response) and stderr (errors) concurrently to avoid pipe deadlock
+        stderr_chunks: List[str] = []
+
+        def _read_stderr() -> None:
+            for line in proc.stderr:       # type: ignore[union-attr]
+                stderr_chunks.append(line)
+            proc.stderr.close()            # type: ignore[union-attr]
+
+        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+        stderr_thread.start()
+
+        chunks: List[str] = []
+        try:
+            for line in proc.stdout:       # type: ignore[union-attr]
+                chunks.append(line)
+        finally:
+            proc.stdout.close()            # type: ignore[union-attr]
+
+        stderr_thread.join(timeout=5)
+        proc.wait()
+
+        if _timed_out.is_set():
+            raise RuntimeError("claude CLI timed out after 300s — no response received")
+
+        if proc.returncode != 0:
+            err = "".join(stderr_chunks)[:500].strip() or "".join(chunks)[:500].strip()
+            raise RuntimeError(f"claude CLI error (exit {proc.returncode}): {err}")
+
+        log.info("CLI_CALL  claude subprocess finished")
+        return "".join(chunks).strip()
 
     # ── Vision paths (screenshot-based generation) ────────────────────
 
@@ -450,6 +523,160 @@ class TestCaseGenerator:
             raise RuntimeError(f"claude CLI error (exit {result.returncode}): {err}")
 
         return result.stdout.strip()
+
+    def _call_openai_vision(self, image_paths: List[str], release_name: str, screen_range: str = "", vision_client: Any = None) -> str:
+        """Generate test cases from images using OpenAI GPT-4o vision."""
+        import base64
+
+        range_note = f" ({screen_range})" if screen_range else ""
+        user_text = (
+            f"Release: {release_name}\n"
+            f"You are looking at {len(image_paths)} screenshot(s){range_note} of a UI design, "
+            f"presented in order (Screenshot 1 = first screen the user sees, etc.).\n\n"
+            f"Carefully analyse every screenshot in sequence and identify ALL visible UI elements:\n"
+            f"- Every section, header, footer\n"
+            f"- Every button, CTA, link with its exact label\n"
+            f"- All visible text: headings, subheadings, body copy, stat counters\n"
+            f"- All input fields, forms, dropdowns\n"
+            f"- All cards (count them exactly)\n"
+            f"- All images, icons, illustrations\n"
+            f"- All navigation links\n"
+            f"- User flows across screens\n\n"
+            f"Then generate comprehensive QA test cases following all the rules in your system prompt.\n"
+            f"Generate 20–50 test cases as a JSON array only."
+        )
+
+        content: List[Any] = []
+        for i, path in enumerate(image_paths, 1):
+            ext = Path(path).suffix.lower().lstrip(".")
+            media_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                         "gif": "image/gif", "webp": "image/webp"}
+            media_type = media_map.get(ext, "image/png")
+            with open(path, "rb") as fh:
+                b64 = base64.standard_b64encode(fh.read()).decode("utf-8")
+            content.append({"type": "text", "text": f"Screenshot {i}:"})
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{media_type};base64,{b64}", "detail": "high"},
+            })
+        content.append({"type": "text", "text": user_text})
+
+        response = vision_client.chat.completions.create(
+            model="gpt-4o",
+            max_tokens=8000,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user",   "content": content},
+            ],
+        )
+        return response.choices[0].message.content.strip()
+
+    def _call_gemini_vision(self, image_paths: List[str], release_name: str, screen_range: str = "", api_key: Any = None) -> str:
+        """Generate test cases from images using Google Gemini vision (new google-genai SDK).
+        Tries gemini-2.0-flash first, falls back to gemini-1.5-flash on quota errors."""
+        try:
+            from google import genai as google_genai
+            from google.genai import types as genai_types
+        except ImportError:
+            raise RuntimeError(
+                "google-genai package not installed.\n"
+                "Run: pip install google-genai"
+            )
+
+        client = google_genai.Client(api_key=str(api_key))
+
+        range_note = f" ({screen_range})" if screen_range else ""
+        user_text = (
+            f"Release: {release_name}\n"
+            f"You are looking at {len(image_paths)} screenshot(s){range_note} of a UI design, "
+            f"presented in order (Screenshot 1 = first screen the user sees, etc.).\n\n"
+            f"Carefully analyse every screenshot in sequence and identify ALL visible UI elements:\n"
+            f"- Every section, header, footer\n"
+            f"- Every button, CTA, link with its exact label\n"
+            f"- All visible text: headings, subheadings, body copy, stat counters\n"
+            f"- All input fields, forms, dropdowns\n"
+            f"- All cards (count them exactly)\n"
+            f"- All images, icons, illustrations\n"
+            f"- All navigation links\n"
+            f"- User flows across screens\n\n"
+            f"Then generate comprehensive QA test cases following all the rules in your system prompt.\n"
+            f"Generate 20–50 test cases as a JSON array only."
+        )
+
+        # Use PIL to open and normalise every image — handles HEIC, corrupt files,
+        # wrong extensions, and any format quirks from Slack downloads.
+        try:
+            import PIL.Image as _PIL
+        except ImportError:
+            raise RuntimeError("Pillow not installed. Run: pip install Pillow")
+
+        import os as _os
+        contents: List[Any] = []
+        loaded = 0
+        for i, path in enumerate(image_paths, 1):
+            try:
+                file_size = _os.path.getsize(path)
+                log.info(f"VISION_LOAD  img={i}  path={path}  size={file_size}bytes")
+                img = _PIL.open(path).convert("RGB")
+                log.info(f"VISION_LOAD  img={i}  PIL_format={img.format}  mode={img.mode}  size={img.size}")
+                contents.append(f"Screenshot {i}:")
+                contents.append(img)
+                loaded += 1
+            except Exception as img_err:
+                log.error(f"VISION_LOAD  img={i}  path={path}  error={img_err}")
+                console.print(f"  [yellow]Skipping screenshot {i} (could not open: {img_err})[/]")
+
+        if not loaded:
+            raise RuntimeError("None of the uploaded screenshots could be opened as valid images.")
+
+        contents.append(user_text)
+
+        config = genai_types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            max_output_tokens=8000,
+        )
+
+        # Try models in order; fall back on quota exhaustion
+        for model_name in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite"):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                raw = response.text.strip()
+                log.info(f"GEMINI_RAW  model={model_name}  len={len(raw)}  preview={raw[:300]!r}")
+
+                # If the response has no JSON array, retry once with a harder prompt
+                if "[" not in raw or "]" not in raw:
+                    log.warning(f"GEMINI_NO_JSON  model={model_name} — retrying with explicit JSON prompt")
+                    retry_contents = list(contents)
+                    retry_contents[-1] = (
+                        user_text
+                        + "\n\n⚠️ CRITICAL: You MUST respond with ONLY a JSON array starting with [ and ending with ]. "
+                        "No explanation, no preamble, no markdown. Output the raw JSON array directly. "
+                        "If you see any UI element at all, generate test cases for it. "
+                        "Start your response with [ immediately."
+                    )
+                    retry_response = client.models.generate_content(
+                        model=model_name,
+                        contents=retry_contents,
+                        config=config,
+                    )
+                    raw = retry_response.text.strip()
+                    log.info(f"GEMINI_RETRY_RAW  model={model_name}  len={len(raw)}  preview={raw[:300]!r}")
+
+                return raw
+            except Exception as exc:
+                if "quota" in str(exc).lower() or "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                    console.print(f"  [yellow]Gemini {model_name} quota hit, trying fallback...[/]")
+                    continue
+                raise
+        raise RuntimeError(
+            "Gemini free-tier daily quota exhausted on all models.\n"
+            "This resets every 24 hours — try again tomorrow, or enable billing on your "
+            "Google Cloud project at console.cloud.google.com to get higher limits."
+        )
 
     # ──────────────────────────────────────────────────────────────────
     # Prompt builder
@@ -564,6 +791,7 @@ Generate 20-50 QA test cases as a JSON array only."""
         start = cleaned.find("[")
         end   = cleaned.rfind("]")
         if start == -1 or end == -1:
+            log.warning(f"PARSE_NO_JSON  feature={feature_name!r}  raw_preview={cleaned[:500]!r}")
             console.print(f"  [yellow]Warning:[/] No JSON array found for '{feature_name}'")
             return []
 

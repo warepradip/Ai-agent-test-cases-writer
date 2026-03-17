@@ -71,8 +71,9 @@ def _save_cache() -> None:
     """Persist the in-memory pages cache to disk."""
     try:
         _CACHE_FILE.write_text(json.dumps(_PAGES_CACHE))
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging as _logging
+        _logging.getLogger("qa-agent").warning(f"Cache write failed (non-critical): {exc}")
 
 
 def _file_cache_get(key: str) -> Optional[Dict]:

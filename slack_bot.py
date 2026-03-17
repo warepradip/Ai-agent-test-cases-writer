@@ -39,8 +39,11 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 load_dotenv()
 
-SLACK_BOT_TOKEN = os.getenv("SLACK_TOKEN")
-SLACK_APP_TOKEN = os.getenv("SLACK_APP_TOKEN")
+SLACK_BOT_TOKEN  = os.getenv("SLACK_TOKEN")
+SLACK_APP_TOKEN  = os.getenv("SLACK_APP_TOKEN")
+# User OAuth token — used for file downloads (needs files:read scope).
+# If not set, falls back to bot token (requires files:read on the bot scope).
+SLACK_USER_TOKEN = os.getenv("SLACK_USER_TOKEN", "")
 
 if not SLACK_BOT_TOKEN:
     print("======  SLACK_TOKEN not set in .env")
@@ -79,7 +82,9 @@ def log_event(payload, next):
     try:
         etype = payload.get("type", "unknown")
         sub   = payload.get("subtype", "")
-        user  = payload.get("user") or payload.get("event", {}).get("user", "?")
+        # Button/action payloads have user as a dict {"id": "...", "name": "..."}
+        raw_user = payload.get("user") or payload.get("event", {}).get("user", "?")
+        user = raw_user.get("id", "?") if isinstance(raw_user, dict) else raw_user
         # payload.get("text") can be a dict for button actions — convert to str safely
         raw   = payload.get("text") or payload.get("event", {}).get("text", "") or ""
         text  = str(raw)[:60]
@@ -386,6 +391,23 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
     log.info(f"ROUTE  user={user}  state={state}  thread={thread_ts}")
 
     if state == IDLE:
+        # Recovery: if session somehow reset to IDLE but pending images exist, resume flow
+        pending_images = session.get("pending_images", [])
+        t_lower_idle   = text.strip().strip("`*_~").lower()
+        if pending_images and t_lower_idle in ("done", "generate", "go", "start", "ok", "ok done", "that's all", "thats all"):
+            log.info(f"ROUTE_RECOVERY  user={user}  pending_images={len(pending_images)} — resuming to WAITING_RELEASE_NAME")
+            _update_session(user, channel, {
+                "state":             WAITING_RELEASE_NAME,
+                "pending_img_count": len(pending_images),
+                "suggested_name":    "screenshot_release",
+            })
+            say(
+                f"✅ *Got all {len(pending_images)} screenshot(s)!*\n\n"
+                f"What would you like to call this release?\n"
+                f"_(e.g. `v2.1_login` or just `ok` to use `screenshot_release`)_"
+            )
+            return
+
         if _is_generate_trigger(text):
             # Use _update_session (not _set_session) so status_ts is preserved.
             # This lets _status_reply update the existing message in-place
@@ -489,7 +511,7 @@ def _handle_figma_source(
 ) -> None:
 
     session = _get_session(user, channel)
-    stripped = text.strip()
+    stripped = text.strip().strip("`*_~")   # strip Slack markdown formatting chars
     t_lower  = stripped.lower()
 
     # ── Case 0: Screenshots done — user typed "done" ──────────────
@@ -596,6 +618,33 @@ def _handle_figma_source(
         _send_api_key_button(client, channel, user, thread_ts)
         return
 
+    # ── Case 4b: Screenshots pending — user typed something unrecognised ──
+    # They're in screenshot mode and typed a random message. If it looks like
+    # a release name, treat it as one. Otherwise remind them to type "done".
+    pending_images = session.get("pending_images", [])
+    if pending_images or session.get("screenshot_mode"):
+        # Treat input as release name if it looks like one (short, no spaces / typical naming)
+        stripped_input = text.strip().strip("`*_~")
+        is_release_name = (
+            stripped_input
+            and len(stripped_input) <= 60
+            and not FIGMA_URL_RE.search(stripped_input)
+            and not API_KEY_RE.match(stripped_input)
+        )
+        if pending_images and is_release_name:
+            # Treat as release name directly — skip asking
+            log.info(f"SCREENSHOT_IMPLICIT_NAME  user={user}  name={stripped_input!r}")
+            _handle_release_name(client, say, user, channel, stripped_input, thread_ts)
+        else:
+            # No images yet or ambiguous — remind user what to do
+            count_hint = f"_{len(pending_images)} screenshot(s) received so far._\n\n" if pending_images else ""
+            say(
+                f"📸 {count_hint}"
+                f"Upload your design screenshots, then type *`done`* when finished.\n"
+                f"Or type a release name directly to start generating."
+            )
+        return
+
     # ── Case 5: User wants to browse their Figma projects ─────────────
     # They need a Team ID flow — start with the secure key modal.
     _update_session(user, channel, {"browse_mode": True})
@@ -618,16 +667,31 @@ def _handle_image_upload(
     caption_clean = re.sub(r"<@[A-Z0-9]+>", "", caption).strip()
     session       = _get_session(user, channel)
 
-    # Accumulate screenshots — user sends them screen by screen
-    existing_urls = session.get("pending_images", [])
-    new_urls      = [f.get("url_private_download") or f.get("url_private") for f in image_files if f.get("url_private_download") or f.get("url_private")]
-    all_urls      = existing_urls + new_urls
-    screen_num    = len(all_urls)
+    # Download images IMMEDIATELY while the Slack file token is fresh.
+    # Storing URLs in session causes them to fail later (auth/expiry issues).
+    existing_paths = session.get("pending_images", [])
+    new_paths: List[str] = []
+    for f in image_files:
+        url = f.get("url_private_download") or f.get("url_private")
+        if not url:
+            continue
+        path = _download_slack_image(url)
+        if path:
+            new_paths.append(path)
+        else:
+            log.warning(f"IMAGE_UPLOAD  failed to download one file  user={user}")
 
-    # Save accumulated images
+    all_paths  = existing_paths + new_paths
+    screen_num = len(all_paths)
+
+    if not new_paths:
+        say("⚠️ Could not download the uploaded image(s). Please try again.")
+        return
+
+    # Save accumulated temp file paths (not URLs)
     _update_session(user, channel, {
-        "state":         WAITING_FIGMA_SOURCE,   # stay open for more uploads
-        "pending_images": all_urls,
+        "state":         WAITING_FIGMA_SOURCE,
+        "pending_images": all_paths,
     })
 
     say(
@@ -638,38 +702,61 @@ def _handle_image_upload(
 
 
 def _download_slack_image(url: str) -> Optional[str]:
-    """Download a Slack image to a temp file. Returns the temp file path or None."""
+    """Download a Slack image to a temp file. Returns the temp file path or None.
+
+    Tries SLACK_USER_TOKEN first (has files:read), falls back to bot token.
+    If both return HTML the Slack app is missing the files:read scope.
+    """
     import tempfile, requests as _req
-    try:
-        resp = _req.get(url, headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}, timeout=30)
-        resp.raise_for_status()
-        suffix = ".png"
-        ct = resp.headers.get("content-type", "")
-        if "jpeg" in ct or "jpg" in ct:
-            suffix = ".jpg"
-        elif "gif" in ct:
-            suffix = ".gif"
-        elif "webp" in ct:
-            suffix = ".webp"
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-        tmp.write(resp.content)
-        tmp.close()
-        return tmp.name
-    except Exception as exc:
-        log.error(f"Image download failed: {exc}")
-        return None
+
+    # Prefer user token for downloads — bot token needs explicit files:read scope
+    tokens = [t for t in [SLACK_USER_TOKEN, SLACK_BOT_TOKEN] if t]
+
+    for token in tokens:
+        try:
+            resp = _req.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
+            resp.raise_for_status()
+            ct   = resp.headers.get("content-type", "")
+            size = len(resp.content)
+
+            if size < 100 or "text/html" in ct:
+                log.warning(f"IMG_DOWNLOAD  token={token[:12]}...  html/empty response  size={size}")
+                continue  # try next token
+
+            log.info(f"IMG_DOWNLOAD OK  token={token[:12]}...  content-type={ct}  size={size}bytes")
+            suffix = ".png"
+            if "jpeg" in ct or "jpg" in ct:
+                suffix = ".jpg"
+            elif "gif" in ct:
+                suffix = ".gif"
+            elif "webp" in ct:
+                suffix = ".webp"
+
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+            tmp.write(resp.content)
+            tmp.close()
+            return tmp.name
+        except Exception as exc:
+            log.warning(f"IMG_DOWNLOAD  token={token[:12]}...  error={exc}")
+            continue
+
+    log.error(
+        "IMG_DOWNLOAD failed for all tokens — Slack app is missing 'files:read' scope.\n"
+        "Fix: api.slack.com/apps → OAuth & Permissions → Bot Token Scopes → add 'files:read' → reinstall app.\n"
+        "Quick fix: add SLACK_USER_TOKEN=xoxp-... to .env"
+    )
+    return None
 
 
-def _run_image_pipeline(
+def _run_image_pipeline_from_paths(
     client, say, user: str, channel: str,
-    image_files: list, release_name: str, thread_ts: Optional[str],
+    tmp_paths: List[str], release_name: str, thread_ts: Optional[str],
 ) -> None:
-    """Download images and generate test cases from them using Claude vision."""
-    import tempfile
+    """Generate test cases from already-downloaded temp image paths."""
     from pathlib import Path as _Path
     from tools.testcase_generator import TestCaseGenerator
     from tools.excel_writer import ExcelWriter
-    from tools.slack_notifier import SlackNotifier
+    import os as _os
 
     def update_status(msg: str) -> None:
         try:
@@ -677,7 +764,79 @@ def _run_image_pipeline(
         except Exception:
             pass
 
-    # Download all images
+    log.info(f"IMAGE_PIPELINE START  user={user}  release={release_name}  images={len(tmp_paths)}")
+
+    try:
+        test_cases = TestCaseGenerator().generate_from_images(tmp_paths, release_name)
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE ERROR  user={user}  error={exc}")
+        update_status(f"❌ Test case generation failed.\n\nError: `{str(exc)[:300]}`")
+        _clear_session(user, channel)
+        return
+    finally:
+        for p in tmp_paths:
+            try:
+                _os.unlink(p)
+            except Exception:
+                pass
+
+    if not test_cases:
+        update_status("⚠️ No test cases were generated. The screenshots may not contain clear UI elements.")
+        _clear_session(user, channel)
+        return
+
+    try:
+        xlsx_path = ExcelWriter(release_name).write(test_cases)
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE Excel error: {exc}")
+        update_status(f"❌ Could not write Excel file.\n\nError: `{str(exc)[:200]}`")
+        _clear_session(user, channel)
+        return
+
+    if not _Path(xlsx_path).exists():
+        log.error(f"IMAGE_PIPELINE Excel file missing: {xlsx_path}")
+        update_status("❌ Excel file was not created. Please try again.")
+        _clear_session(user, channel)
+        return
+
+    log.info(f"IMAGE_PIPELINE END  user={user}  test_cases={len(test_cases)}")
+
+    try:
+        with open(xlsx_path, "rb") as fh:
+            client.files_upload_v2(
+                channel=channel,
+                file=fh,
+                filename=_Path(xlsx_path).name,
+                title=f"{release_name} — QA Test Cases ({len(test_cases)} tests)",
+                initial_comment=(
+                    f"✅ *Done!* Generated *{len(test_cases)} test cases* for `{release_name}` "
+                    f"from {len(tmp_paths)} screenshot(s). 🎉"
+                ),
+            )
+        log.info(f"IMAGE_PIPELINE UPLOAD SUCCESS  file={_Path(xlsx_path).name}")
+    except Exception as exc:
+        log.error(f"IMAGE_PIPELINE upload error: {exc}")
+        update_status(
+            f"✅ *{len(test_cases)} test cases generated!*\n\n"
+            f"File saved at: `{xlsx_path}`\n_(Upload to Slack failed: {exc})_"
+        )
+
+    _clear_session(user, channel)
+
+
+def _run_image_pipeline(
+    client, say, user: str, channel: str,
+    image_files: list, release_name: str, thread_ts: Optional[str],
+) -> None:
+    """Legacy wrapper: downloads image_files then calls _run_image_pipeline_from_paths."""
+    from pathlib import Path as _Path
+
+    def update_status(msg: str) -> None:
+        try:
+            client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=msg)
+        except Exception:
+            pass
+
     tmp_paths = []
     for f in image_files:
         url = f.get("url_private_download") or f.get("url_private")
@@ -691,74 +850,7 @@ def _run_image_pipeline(
         _clear_session(user, channel)
         return
 
-    log.info(f"IMAGE_PIPELINE START  user={user}  release={release_name}  images={len(tmp_paths)}")
-
-    try:
-        generator = TestCaseGenerator()
-        test_cases = generator.generate_from_images(tmp_paths, release_name)
-    except Exception as exc:
-        log.error(f"IMAGE_PIPELINE ERROR  user={user}  error={exc}")
-        update_status(f"❌ Test case generation failed.\n\nError: `{str(exc)[:300]}`")
-        _clear_session(user, channel)
-        return
-    finally:
-        # Clean up temp files
-        for p in tmp_paths:
-            try:
-                import os as _os
-                _os.unlink(p)
-            except Exception:
-                pass
-
-    if not test_cases:
-        update_status("⚠️ No test cases were generated. The screenshots may not contain clear UI elements.")
-        _clear_session(user, channel)
-        return
-
-    # Write Excel
-    output_dir = _Path(PROJECT_DIR) / "output"
-    output_dir.mkdir(exist_ok=True)
-    xlsx_path  = output_dir / f"{release_name}_test_cases.xlsx"
-
-    design_data = {
-        "release_name": release_name,
-        "release_dir":  "screenshots",
-        "features": [{"name": release_name, "test_cases": test_cases}],
-    }
-
-    try:
-        writer = ExcelWriter()
-        writer.write(test_cases, str(xlsx_path), release_name)
-    except Exception as exc:
-        log.error(f"IMAGE_PIPELINE Excel error: {exc}")
-        update_status(f"❌ Could not write Excel file.\n\nError: `{str(exc)[:200]}`")
-        _clear_session(user, channel)
-        return
-
-    log.info(f"IMAGE_PIPELINE END  user={user}  test_cases={len(test_cases)}")
-
-    # Upload Excel to Slack
-    try:
-        with open(str(xlsx_path), "rb") as fh:
-            client.files_upload_v2(
-                channel=channel,
-                file=fh,
-                filename=xlsx_path.name,
-                title=f"{release_name} — QA Test Cases ({len(test_cases)} tests)",
-                initial_comment=(
-                    f"✅ *Done!* Generated *{len(test_cases)} test cases* for `{release_name}` "
-                    f"from {len(image_files)} screenshot(s). 🎉"
-                ),
-            )
-        log.info(f"IMAGE_PIPELINE UPLOAD SUCCESS  file={xlsx_path.name}")
-    except Exception as exc:
-        log.error(f"IMAGE_PIPELINE upload error: {exc}")
-        update_status(
-            f"✅ *{len(test_cases)} test cases generated!*\n\n"
-            f"File saved at: `{xlsx_path}`\n_(Upload to Slack failed: {exc})_"
-        )
-
-    _clear_session(user, channel)
+    _run_image_pipeline_from_paths(client, say, user, channel, tmp_paths, release_name, thread_ts)
 
 
 # ── FIX #3: Secure API key entry via Slack modal ─────────────────────
@@ -1101,21 +1193,20 @@ def _handle_release_name(
             say("❓ That doesn't look like a valid release name. Please try again (e.g. `v2.1_login`).")
             return
 
-    # ── Image path: pending screenshots instead of Figma file ────────
+    # ── Image path: pending screenshots already downloaded to temp files ──
     pending_images = session.get("pending_images", [])
     if pending_images:
-        img_count = session.get("pending_img_count", len(pending_images))
+        img_count = len(pending_images)
         say(
             f"🖼️ *Analysing {img_count} screenshot(s)...*\n"
             f"• Release: `{release_name}`\n\n"
             f"_Visually inspecting the design — this takes 1–3 minutes._"
         )
         _update_session(user, channel, {"state": GENERATING, "release_name": release_name})
-        # Rebuild image_files list from stored URLs (re-download needed)
-        fake_files = [{"url_private_download": url} for url in pending_images if url]
+        # Images are already downloaded to temp paths — pass directly
         threading.Thread(
-            target=_run_image_pipeline,
-            args=(client, say, user, channel, fake_files, release_name, thread_ts),
+            target=_run_image_pipeline_from_paths,
+            args=(client, say, user, channel, pending_images, release_name, thread_ts),
             daemon=True,
         ).start()
         return
@@ -1390,6 +1481,17 @@ def _run_pipeline_queued(
 
     try:
         _run_pipeline(client, channel, user, file_key, release_name, api_key, thread_ts, node_id)
+    except Exception as exc:
+        import traceback
+        log.error(f"PIPELINE CRASH  user={user}  error={exc}\n{traceback.format_exc()}")
+        try:
+            client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=f"❌ *An unexpected error crashed the pipeline.*\n\nError: `{exc}`\n\nPlease try again.",
+            )
+        except Exception:
+            pass
     finally:
         _PIPELINE_SEM.release()
 
@@ -1478,18 +1580,30 @@ def _run_pipeline(
     state_count = sum(len(f.get("states", [])) for f in features)
     iact_count  = sum(len(f.get("interactions", [])) for f in features)
 
-    update_status(
+    base_analysis_msg = (
         f"✅ *Design analysed:* _{file_name}_\n"
         f"• Screens: *{len(features)}*\n"
         f"• States detected: *{state_count}* (error, disabled, loading, …)\n"
         f"• Prototype interactions: *{iact_count}*\n\n"
-        f"🤖 *Generating test cases...*\n"
-        f"☕ _Grab a tea and chill — I'll drop the Excel file here when done._"
+    )
+    update_status(
+        base_analysis_msg
+        + "🤖 *Generating test cases...*\n"
+          "☕ _Grab a tea and chill — I'll drop the Excel file here when done._"
     )
 
     # ── Step 3: Generate test cases ───────────────────────────────
+    # Per-feature callback — updates Slack status after each screen is done
+    def _on_feature_done(idx: int, total: int, name: str, count: int) -> None:
+        update_status(
+            base_analysis_msg
+            + f"🤖 *Generating test cases...* ({idx}/{total} screens done)\n"
+              f"_Last: {name} — {count} cases_\n"
+              f"☕ _Almost there!_"
+        )
+
     try:
-        test_cases = TestCaseGenerator().generate(design_data)
+        test_cases = TestCaseGenerator().generate(design_data, status_callback=_on_feature_done)
     except Exception as exc:
         update_status(f"❌ *Test case generation failed.*\n\nError: `{exc}`")
         _clear_session(user, channel)
@@ -1598,6 +1712,7 @@ def _release_name_from_url(url: str) -> str:
 def handle_app_error(error, body, logger):
     import traceback
     logger.error(f"App error: {error}\n{traceback.format_exc()}")
+
 
 
 # ── Entry point with auto-reconnect ───────────────────────────────────
