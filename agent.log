@@ -1,0 +1,95 @@
+/Users/pradipware/Library/Python/3.9/lib/python/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020
+  warnings.warn(
+12:52:13  INFO     Bot user ID: U0AKHFPTE1J  (qaagent)
+12:52:14  INFO     A new session has been established (session id: acf34716-db52-4cdd-9826-e08afb2daea0)
+12:52:14  INFO     ⚡️ Bolt app is running!
+12:52:14  INFO     Starting to receive messages from a new connection (session id: acf34716-db52-4cdd-9826-e08afb2daea0)
+12:52:31  INFO     EVENT  type=message  user=U09GDSTA9QA  text='hi'
+12:52:31  INFO     MSG  is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ  text='hi'
+12:52:31  INFO     ROUTE  user=U09GDSTA9QA  state=IDLE  thread=None
+12:52:31  INFO     SENT   channel=D0AKE7UQKDZ  thread=top-level  ts=1774250551.791919
+12:52:41  INFO     EVENT  type=message  user=U09GDSTA9QA  text='genrate the test cases'
+12:52:41  INFO     MSG  is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ  text='genrate the test cases'
+12:52:41  INFO     ROUTE  user=U09GDSTA9QA  state=IDLE  thread=None
+12:52:41  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:52:45  INFO     EVENT  type=message  user=U09GDSTA9QA  text='<https://www.figma.com/design/8RJ9EQCFzHEu4Piml3TmYM/MM-Web-'
+12:52:45  INFO     MSG  is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ  text='<https://www.figma.com/design/8RJ9EQCFzHEu4Piml3TmYM/MM-Web-'
+12:52:45  INFO     ROUTE  user=U09GDSTA9QA  state=WAITING_FIGMA_SOURCE  thread=None
+12:52:45  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:52:45  INFO     PAGE_FETCH START  user=U09GDSTA9QA  file=8RJ9EQCFzHEu4Piml3TmYM
+12:52:45  ERROR    PAGE_FETCH ERROR  user=U09GDSTA9QA  error=Invalid Figma API key or insufficient permissions.
+12:52:46  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:52:46  INFO     UPDATE(button) channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:54:41  INFO     EVENT  type=button  user=?  text="{'type': 'plain_text', 'text': ':key: Enter Token Securely',"
+12:54:44  INFO     EVENT  type=modal  user=?  text=''
+12:54:45  INFO     Saved Figma API key for user U09GDSTA9QA (pradip@zoop.one)
+12:54:45  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:54:45  INFO     PAGE_FETCH START  user=U09GDSTA9QA  file=8RJ9EQCFzHEu4Piml3TmYM
+12:54:50  INFO     PAGE_FETCH OK  user=U09GDSTA9QA  pages=10
+12:54:50  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:55:01  INFO     EVENT  type=message  user=U09GDSTA9QA  text='2'
+12:55:01  INFO     MSG  is_dm=True  user=U09GDSTA9QA  channel=D0AKE7UQKDZ  text='2'
+12:55:01  INFO     ROUTE  user=U09GDSTA9QA  state=WAITING_PAGE  thread=None
+12:55:01  INFO     UPDATE channel=D0AKE7UQKDZ  ts=1774250551.791919
+12:55:01  INFO     PIPELINE START  user=U09GDSTA9QA  release=v340_Ready_for_DEV  file=8RJ9EQCFzHEu4Piml3TmYM  node=7940:16023
+12:55:02  INFO     SENT   channel=D0AKE7UQKDZ  thread=top-level  ts=1774250701.855189
+12:55:08  INFO     STATUS_UPDATE  ts=1774250701.855189
+12:55:08  INFO     STATUS_UPDATE  ts=1774250701.855189
+============================================================
+  QA Agent Slack Bot — Starting
+============================================================
+  Generator  : Claude Pro CLI (no API charges)
+  Claude CLI : /Users/pradipware/.local/bin/claude
+  Figma key  : not set — users will enter their own
+
+  Teammates can use the bot by:
+  • DM @QA-Agent directly → type 'generate test cases'
+  • In any channel        → @QA-Agent generate test cases
+
+  Running on YOUR machine, YOUR Claude Pro plan.
+  No API charges. No setup needed for your team.
+============================================================
+
+  Generator mode: Claude Pro CLI (no API charges)
+12:55:08  INFO     GENERATE_FEATURE  (1/5)  name='Frame 1618873644'
+
+  Generating: Frame 1618873644 (1/5)
+12:55:08  INFO     CLI_CALL  starting claude subprocess
+12:56:37  INFO     CLI_CALL  claude subprocess finished
+12:56:37  INFO     GENERATE_DONE  feature='Frame 1618873644'  count=44
+  ✓ 44 test case(s) for Frame 1618873644
+12:56:37  INFO     STATUS_UPDATE  ts=1774250701.855189
+12:56:37  INFO     GENERATE_FEATURE  (2/5)  name='Frame 1618873643'
+
+  Generating: Frame 1618873643 (2/5)
+12:56:37  INFO     CLI_CALL  starting claude subprocess
+12:57:54  INFO     CLI_CALL  claude subprocess finished
+12:57:54  INFO     GENERATE_DONE  feature='Frame 1618873643'  count=42
+  ✓ 42 test case(s) for Frame 1618873643
+12:57:54  INFO     STATUS_UPDATE  ts=1774250701.855189
+12:57:54  INFO     GENERATE_FEATURE  (3/5)  name='App Page'
+
+  Generating: App Page (3/5)
+12:57:54  INFO     CLI_CALL  starting claude subprocess
+12:59:34  INFO     CLI_CALL  claude subprocess finished
+12:59:34  INFO     GENERATE_DONE  feature='App Page'  count=51
+  ✓ 51 test case(s) for App Page
+12:59:35  INFO     STATUS_UPDATE  ts=1774250701.855189
+12:59:35  INFO     GENERATE_FEATURE  (4/5)  name='landing'
+
+  Generating: landing (4/5)
+12:59:35  INFO     CLI_CALL  starting claude subprocess
+13:01:01  INFO     CLI_CALL  claude subprocess finished
+13:01:01  INFO     GENERATE_DONE  feature='landing'  count=50
+  ✓ 50 test case(s) for landing
+13:01:01  INFO     STATUS_UPDATE  ts=1774250701.855189
+13:01:01  INFO     GENERATE_FEATURE  (5/5)  name='landing'
+
+  Generating: landing (5/5)
+13:01:01  INFO     CLI_CALL  starting claude subprocess
+13:02:40  INFO     CLI_CALL  claude subprocess finished
+13:02:40  INFO     GENERATE_DONE  feature='landing'  count=48
+  ✓ 48 test case(s) for landing
+13:02:40  INFO     STATUS_UPDATE  ts=1774250701.855189
+13:02:41  INFO     STATUS_UPDATE  ts=1774250701.855189
+  ✓ Excel saved: output/v340_Ready_for_DEV_test_cases.xlsx

@@ -22,8 +22,10 @@ import requests
 
 log = logging.getLogger(__name__)
 
-FIGMA_BASE  = "https://api.figma.com/v1"
-FILE_KEY_RE = re.compile(r"figma\.com/(?:file|design|proto)/([A-Za-z0-9_-]+)")
+FIGMA_BASE    = "https://api.figma.com/v1"
+FILE_KEY_RE   = re.compile(r"figma\.com/(?:file|design|proto)/([A-Za-z0-9_-]+)")
+# Matches Figma auto-generated frame names like "Frame 1618873644" or "Group 23"
+_AUTO_NAME_RE = re.compile(r"^(Frame|Group|Rectangle|Vector|Ellipse|Polygon|Star|Component|Instance)\s+\d+$", re.IGNORECASE)
 
 # ── Pages cache (persistent) ──────────────────────────────────────────
 # Survives bot restarts. {file_key: {"pages": [...], "ts": float}}
@@ -163,9 +165,20 @@ class FigmaAPIClient:
         return resp.get("files", [])
 
     def get_file(self, file_key: str) -> Dict[str, Any]:
-        """Fetch full Figma file document. Cached in memory for 30 min."""
+        """Fetch full Figma file document. Cached in memory for 2 hours."""
         cache_key = f"file:{file_key}"
-        return _coalesced_fetch(cache_key, lambda: self._get(f"/files/{file_key}"))
+        result = _coalesced_fetch(cache_key, lambda: self._get(f"/files/{file_key}"))
+        # Backfill pages cache so future get_file_pages() calls are free
+        if file_key not in _PAGES_CACHE or (time.time() - _PAGES_CACHE[file_key]["ts"]) >= _PAGES_CACHE_TTL:
+            pages = [
+                {"id": p["id"], "name": p["name"]}
+                for p in result.get("document", {}).get("children", [])
+                if p.get("type") == "CANVAS"
+            ]
+            if pages:
+                _PAGES_CACHE[file_key] = {"pages": pages, "ts": time.time()}
+                _save_cache()
+        return result
 
     def get_file_pages(self, file_key: str) -> List[Dict[str, str]]:
         """
@@ -175,10 +188,24 @@ class FigmaAPIClient:
           repeatedly when the user retries quickly or hits a rate limit.
         - Enforces a hard 20s total wall-clock timeout via ThreadPoolExecutor.
         """
-        # Serve from cache if fresh
+        # Serve from pages cache if fresh
         cached = _PAGES_CACHE.get(file_key)
         if cached and (time.time() - cached["ts"]) < _PAGES_CACHE_TTL:
+            log.debug(f"get_file_pages CACHE HIT  file={file_key}")
             return cached["pages"]
+
+        # Check if the full file is already in memory cache — extract pages for free
+        full_file = _file_cache_get(f"file:{file_key}")
+        if full_file is not None:
+            pages = [
+                {"id": p["id"], "name": p["name"]}
+                for p in full_file.get("document", {}).get("children", [])
+                if p.get("type") == "CANVAS"
+            ]
+            log.debug(f"get_file_pages FROM FILE CACHE  file={file_key}  pages={len(pages)}")
+            _PAGES_CACHE[file_key] = {"pages": pages, "ts": time.time()}
+            _save_cache()
+            return pages
 
         def _fetch():
             return self._get(f"/files/{file_key}", params={"depth": 1}, _retries=3)
@@ -403,6 +430,37 @@ class FigmaAPIClient:
 
         raise ValueError("Figma API request failed after retries.")
 
+    @staticmethod
+    def _infer_screen_name(frame: Dict, components: List[Dict]) -> str:
+        """
+        Return a human-readable screen name.
+        If the Figma frame has an auto-generated ID name (e.g. 'Frame 1618873644'),
+        derive a meaningful name from the largest visible text or first named component.
+        """
+        raw_name = frame.get("name", "").strip()
+        if raw_name and not _AUTO_NAME_RE.match(raw_name):
+            return raw_name  # designer gave it a real name — use it
+
+        # Try largest TEXT node content as the screen label
+        text_nodes = [
+            c for c in components
+            if c.get("type") == "TEXT" and c.get("characters", "").strip()
+        ]
+        if text_nodes:
+            best = max(text_nodes[:15], key=lambda c: len(c.get("characters", "")))
+            label = best["characters"].strip()[:50]
+            if label:
+                return label
+
+        # Fall back to the first non-auto-named child component
+        for c in components[:10]:
+            cname = c.get("name", "").strip()
+            if cname and not _AUTO_NAME_RE.match(cname):
+                return cname[:50]
+
+        # Last resort — keep the original name even if it's an ID
+        return raw_name or "Screen"
+
     def _frame_to_feature(self, frame: Dict, page_name: str) -> Optional[Dict]:
         if not isinstance(frame, dict):
             return None
@@ -410,7 +468,7 @@ class FigmaAPIClient:
             return None
         components = self._collect_components(frame)
         return {
-            "name": frame.get("name", "Screen"),
+            "name": self._infer_screen_name(frame, components),
             "source": f"figma_api/{page_name}",
             "type": "screen",
             "components": components,

@@ -84,6 +84,7 @@ SYSTEM_PROMPT = """You are an expert QA Engineer with 10+ years of experience in
 ⚠️  Do NOT invent features, flows, API endpoints, or screen content NOT mentioned in the design.
 ⚠️  Do NOT use any background knowledge about the application. Treat the design description as the ONLY source of truth.
 ⚠️  If the design is a landing/marketing page, write ONLY marketing page tests (CTAs, sections, links, images). Do NOT add login, OTP, search, or API tests unless those elements are explicitly shown in the design.
+⚠️  NEVER mention Figma internal IDs in any field. Names like "Frame 1618873644", "Group 23", "Rectangle 5", "Vector 12" are Figma auto-generated IDs — NEVER copy them into titles, preconditions, steps, or expected results. Replace them with a descriptive name derived from the visible content (e.g. "RTO Verification Badge", "Login Screen", "Feature Cards Section").
 
 == HOW TO WORK ==
 
@@ -741,8 +742,20 @@ class TestCaseGenerator:
 
         few_shot = f"\n{_FEW_SHOT_EXAMPLES}\n" if _FEW_SHOT_EXAMPLES else ""
 
+        # Strip Figma auto-generated IDs from the screen name before passing to Claude
+        _auto_id_re = re.compile(
+            r"^(Frame|Group|Rectangle|Vector|Ellipse|Polygon|Star|Component|Instance)\s+\d+$",
+            re.IGNORECASE,
+        )
+        raw_screen_name = feature.get("name", "Unknown")
+        screen_name = (
+            "Screen"
+            if _auto_id_re.match(raw_screen_name.strip())
+            else raw_screen_name
+        )
+
         return f"""Release: {release_name}
-Feature / Screen: {feature.get('name', 'Unknown')}
+Feature / Screen: {screen_name}
 PAGE TYPE: {page_type}
 {few_shot}
 --- UI Description ---
@@ -763,6 +776,8 @@ PAGE TYPE: {page_type}
 
 IMPORTANT: This is a {page_type} page.
 ⚠️  ONLY generate test cases for UI elements explicitly listed in this design. Do NOT invent functionality.
+⚠️  NEVER reference Figma frame IDs (Frame XXXXXXX, Group XX, etc.) anywhere in your output.
+⚠️  In Precondition, describe WHERE the user is using the actual page/screen name from the design (e.g. "User is on the MyMotor landing page", "User is on the Login screen") — never say "Frame XXXXXXX".
 
 REQUIRED COVERAGE:
 1. Write a test for EVERY clickable element listed above (buttons, links, nav items, cards, CTAs).

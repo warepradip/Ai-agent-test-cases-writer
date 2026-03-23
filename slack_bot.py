@@ -567,13 +567,26 @@ def _handle_figma_source(
         if api_key:
             key_note = "_(using your saved Figma key)_" if not os.getenv("FIGMA_API_KEY") else ""
             _update_session(user, channel, {"pending_api_key": api_key})
-            say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`{node_hint}\n\n_Fetching pages..._")
-            # Run in background so the event handler returns immediately
-            threading.Thread(
-                target=_ask_page_selection_bg,
-                args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
-                daemon=True,
-            ).start()
+            if node_id:
+                # Specific frame already in URL — skip page listing (saves 1 API call)
+                _update_session(user, channel, {
+                    "state":        WAITING_RELEASE_NAME,
+                    "suggested_name": release_name,
+                })
+                say(
+                    f"✅ *Figma frame detected!* {key_note}\n"
+                    f"• File key: `{file_key}`\n• Frame node: `{node_id}`\n\n"
+                    f"What would you like to call this release?\n"
+                    f"_(Reply with a name or just `ok` to use `{release_name}`)_"
+                )
+            else:
+                say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`\n\n_Fetching pages..._")
+                # Run in background so the event handler returns immediately
+                threading.Thread(
+                    target=_ask_page_selection_bg,
+                    args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
+                    daemon=True,
+                ).start()
         else:
             # No API key — ask once, it'll be saved for future sessions
             _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE})
@@ -1051,9 +1064,37 @@ def _ask_page_selection_bg(
             )
         elif "timed out" in err_str.lower() or "timeout" in err_str.lower() or "20s" in err_str:
             say(f"⏳ *Figma is taking too long to respond.*\n\nThe file may be very large. Please wait a moment and try again.")
+            _clear_session(user, channel)
+        elif (
+            "401" in err_str
+            or "403" in err_str
+            or "invalid figma api key" in err_str.lower()
+            or "insufficient permissions" in err_str.lower()
+            or "invalid token" in err_str.lower()
+        ):
+            # Key is expired or missing — clear it and re-prompt
+            _update_session(user, channel, {
+                "state":            WAITING_FIGMA_SOURCE,
+                "api_key":          None,
+                "pending_file_key": file_key,
+                "pending_node_id":  _get_session(user, channel).get("pending_node_id"),
+            })
+            # Also clear from persistent user store so stale key isn't reused
+            try:
+                from tools.user_store import clear_figma_key
+                clear_figma_key(user)
+            except Exception:
+                pass
+            say(
+                "🔑 *Your Figma API key has expired or is no longer valid.*\n\n"
+                "Please generate a new Personal Access Token:\n"
+                "*Figma → Profile → Settings → Personal Access Tokens → Generate new token*\n\n"
+                "Then click the button below to enter it securely."
+            )
+            _send_api_key_button(client, channel, user, thread_ts)
         else:
             say(f"❌ Could not fetch file pages.\n\nError: `{err_str[:200]}`")
-        _clear_session(user, channel)
+            _clear_session(user, channel)
         return
 
     if not pages:
@@ -1089,48 +1130,6 @@ def _ask_page_selection_bg(
         lines.append(f"*{idx}.* {page['name']}")
     say("\n".join(lines))
 
-
-def _ask_page_selection(
-    say, user: str, channel: str, file_key: str, api_key: str
-) -> bool:
-    """
-    Fetch the file's pages and show a numbered list to the user.
-    Stores pages in session and sets state to WAITING_PAGE.
-    Returns True if pages were found, False if only one page (auto-select).
-    """
-    log.info(f"PAGE_FETCH START  user={user}  file={file_key}")
-    try:
-        figma = FigmaAPIClient(api_key)
-        pages = figma.get_file_pages(file_key)
-        log.info(f"PAGE_FETCH OK  user={user}  pages={len(pages)}")
-    except Exception as exc:
-        log.error(f"PAGE_FETCH ERROR  user={user}  error={exc}")
-        say(f"❌ Could not fetch file pages.\n\nError: `{exc}`")
-        return False
-
-    if not pages:
-        return False
-
-    if len(pages) == 1:
-        # Only one page — auto-select, no need to ask
-        _update_session(user, channel, {
-            "state":          WAITING_RELEASE_NAME,
-            "selected_page":  pages[0],
-            "suggested_name": _sanitize_release_name(pages[0]["name"]),
-        })
-        return False
-
-    _update_session(user, channel, {"state": WAITING_PAGE, "pages": pages})
-
-    lines = [
-        "📄 *This file has multiple pages (releases):*\n\n"
-        "Which page do you want to generate test cases for?\n"
-        "Reply with the *number*:\n"
-    ]
-    for idx, page in enumerate(pages, 1):
-        lines.append(f"*{idx}.* {page['name']}")
-    say("\n".join(lines))
-    return True
 
 
 def _sanitize_release_name(name: str) -> str:
