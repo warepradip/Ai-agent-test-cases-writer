@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -8,23 +7,30 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Library/Developer/CommandLineTools/usr/bin/python3</string>
-        <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/slack_bot.py</string>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>exec /opt/homebrew/bin/python3 "/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/slack_bot.py"</string>
     </array>
 
     <key>WorkingDirectory</key>
     <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator</string>
 
+    <!-- Start automatically when you log in -->
     <key>RunAtLoad</key>
     <true/>
 
+    <!-- Restart if it crashes -->
     <key>KeepAlive</key>
     <true/>
 
+    <!-- Log output -->
     <key>StandardOutPath</key>
-    <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/output/bot.log</string>
-
+    <string>/tmp/qaagent-bot.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/pradipware/Documents/Ai Agents/AI-agent-Testcases-creator/output/bot_error.log</string>
+    <string>/tmp/qaagent-bot.log</string>
+
+    <!-- Wait 5s before restarting after a crash -->
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
 </dict>
 </plist>
