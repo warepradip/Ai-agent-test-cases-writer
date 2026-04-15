@@ -183,15 +183,14 @@ Choose how to provide your design — *no Figma token needed for Option 3*:
    _(Works with any design tool — Figma, Sketch, Adobe XD, web screenshots)_"""
 
 HELP_TEXT = """\
-*QA Automation Agent* 🤖
+I can only generate QA test cases from UI designs — that's my one job. 🙂
 
-I generate professional QA test cases directly from Figma designs.
+To get started, say `generate test cases` and I'll ask you to share your design via:
+• *Figma link* — paste any `figma.com/design/...` URL
+• *Screenshots* — upload images directly here (no Figma token needed)
+• *Figma API key* — browse and pick a file from your team's projects
 
-Just say:
-• `generate test cases`
-• `create test cases for the login screen`
-
-I'll guide you step by step."""
+I'll generate a colour-coded Excel file with 20–50 test cases covering positive, negative, edge case, and validation scenarios."""
 
 
 def _session_key(user: str, channel: str) -> str:
