@@ -691,8 +691,16 @@ class TestCaseGenerator:
 
                 return raw
             except Exception as exc:
-                if "quota" in str(exc).lower() or "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
-                    console.print(f"  [yellow]Gemini {model_name} quota hit, trying fallback...[/]")
+                err = str(exc)
+                if (
+                    "quota" in err.lower()
+                    or "429" in err
+                    or "RESOURCE_EXHAUSTED" in err
+                    or "503" in err
+                    or "UNAVAILABLE" in err
+                    or "Service Unavailable" in err
+                ):
+                    console.print(f"  [yellow]Gemini {model_name} unavailable, trying next model...[/]")
                     continue
                 raise
         raise RuntimeError(

@@ -417,6 +417,15 @@ def _route(client, user: str, channel: str, text: str, thread_ts: Optional[str])
                 "thread_ts": thread_ts,
             })
             say(ASK_SOURCE)
+        elif FIGMA_URL_RE.search(text):
+            # User pasted a Figma URL while idle — start the flow directly
+            _update_session(user, channel, {
+                "state":     WAITING_FIGMA_SOURCE,
+                "channel":   channel,
+                "thread_ts": thread_ts,
+            })
+            _handle_figma_source(client, say, user, channel, text, thread_ts)
+            return
         elif API_KEY_RE.match(text.strip()):
             # User pasted a Figma PAT while idle — save it and advance flow
             _update_session(user, channel, {
@@ -1072,10 +1081,19 @@ def _ask_page_selection_bg(
             except Exception:
                 pass
             say(
-                "🔑 *Your Figma API key has expired or is no longer valid.*\n\n"
-                "Please generate a new Personal Access Token:\n"
-                "*Figma → Profile → Settings → Personal Access Tokens → Generate new token*\n\n"
-                "Then click the button below to enter it securely."
+                "❌ *Figma rejected your API token.* Here's what to check:\n\n"
+                "*Reason 1 — You don't have access to this file*\n"
+                "• Open Figma in your browser and try to open the same link\n"
+                "• If you can't open it → ask the file owner to share it with you\n"
+                "• Your token can only access files your Figma account can see\n\n"
+                "*Reason 2 — Wrong token or wrong Figma account*\n"
+                "• Make sure you generated the token from the same account that has access to the file\n"
+                "• If you have a personal and a work Figma account, check you're using the right one\n\n"
+                "*Reason 3 — Token was copied incorrectly*\n"
+                "• Go to Figma → Profile picture → Settings → Personal Access Tokens\n"
+                "• Delete the old token and generate a fresh one\n"
+                "• Copy the full `figd_...` token carefully before the page refreshes\n\n"
+                "Once you have a valid token, click the button below to enter it securely 👇"
             )
             _send_api_key_button(client, channel, user, thread_ts)
         else:
