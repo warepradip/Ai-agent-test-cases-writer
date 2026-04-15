@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -23,6 +24,27 @@ console = Console()
 log = logging.getLogger("qa-agent")
 
 MODEL        = "claude-opus-4-6"
+
+# Known install locations for the claude CLI (checked in order)
+_CLAUDE_FALLBACK_PATHS = [
+    "/Users/pradipware/.local/bin/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+]
+
+def _resolve_claude_bin() -> str:
+    """Return the absolute path to the claude CLI binary.
+
+    Checks PATH first, then falls back to known install locations so the bot
+    works even when the LaunchAgent environment has a minimal PATH.
+    """
+    found = shutil.which("claude")
+    if found:
+        return found
+    for path in _CLAUDE_FALLBACK_PATHS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "claude"  # last resort — will surface a clear FileNotFoundError
 VALID_TYPES  = {
     "Positive", "Negative", "Edge Case", "Validation", "UI", "Navigation", "Boundary",
     "Functional", "Regression", "Backend", "Security", "UX",
@@ -382,7 +404,7 @@ class TestCaseGenerator:
 
         log.info("CLI_CALL  starting claude subprocess")
         proc = subprocess.Popen(
-            ["claude", "-p", full_prompt],
+            [_resolve_claude_bin(), "-p", full_prompt],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -509,7 +531,7 @@ class TestCaseGenerator:
             f"Generate 20–50 QA test cases as a JSON array only."
         )
 
-        cmd = ["claude", "-p", prompt]
+        cmd = [_resolve_claude_bin(), "-p", prompt]
         for path in image_paths:
             cmd.extend(["--image", path])
 

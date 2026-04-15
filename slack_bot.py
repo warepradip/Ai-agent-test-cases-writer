@@ -567,26 +567,13 @@ def _handle_figma_source(
         if api_key:
             key_note = "_(using your saved Figma key)_" if not os.getenv("FIGMA_API_KEY") else ""
             _update_session(user, channel, {"pending_api_key": api_key})
-            if node_id:
-                # Specific frame already in URL — skip page listing (saves 1 API call)
-                _update_session(user, channel, {
-                    "state":        WAITING_RELEASE_NAME,
-                    "suggested_name": release_name,
-                })
-                say(
-                    f"✅ *Figma frame detected!* {key_note}\n"
-                    f"• File key: `{file_key}`\n• Frame node: `{node_id}`\n\n"
-                    f"What would you like to call this release?\n"
-                    f"_(Reply with a name or just `ok` to use `{release_name}`)_"
-                )
-            else:
-                say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`\n\n_Fetching pages..._")
-                # Run in background so the event handler returns immediately
-                threading.Thread(
-                    target=_ask_page_selection_bg,
-                    args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
-                    daemon=True,
-                ).start()
+            say(f"✅ *Figma file detected!* {key_note}\n• File key: `{file_key}`\n\n_Fetching pages..._")
+            # Always fetch pages so the user can confirm/select the right one
+            threading.Thread(
+                target=_ask_page_selection_bg,
+                args=(client, say, user, channel, file_key, api_key, release_name, thread_ts),
+                daemon=True,
+            ).start()
         else:
             # No API key — ask once, it'll be saved for future sessions
             _update_session(user, channel, {"state": WAITING_FIGMA_SOURCE})
@@ -1720,7 +1707,14 @@ def _start_bot() -> None:
     import shutil, time
 
     figma_key_status = "shared org key set ✓" if os.getenv("FIGMA_API_KEY") else "not set — users will enter their own"
-    claude_cli       = shutil.which("claude")
+    _claude_fallbacks = [
+        "/Users/pradipware/.local/bin/claude",
+        "/opt/homebrew/bin/claude",
+        "/usr/local/bin/claude",
+    ]
+    claude_cli = shutil.which("claude") or next(
+        (p for p in _claude_fallbacks if os.path.isfile(p) and os.access(p, os.X_OK)), None
+    )
     gen_mode         = "Claude Pro CLI (no API charges)" if not os.getenv("ANTHROPIC_API_KEY") else "Anthropic SDK"
 
     print("=" * 60)
